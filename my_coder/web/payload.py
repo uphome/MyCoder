@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from ..app.compaction import cache_hit_rate, estimate_context_tokens, session_token_totals
+from ..app.compaction import estimate_context_tokens, session_token_totals
 from ..app.constants import MODEL_CONTEXT_WINDOW
 from ..state.session import Session
 from ..values.messages import SessionEvent
@@ -220,7 +220,11 @@ def context_payload(session: Session | None) -> dict | None:
     totals = session_token_totals(session)
     if totals is None:
         return payload  # 无真实 usage（如 fake）：只有占用快照，没有累计账
-    rate = cache_hit_rate(session)
+    # `session_token_totals` 已经给出完整总账，直接从同一份快照算命中率，
+    # 不要在每个 turn/end 上再扫一次整个事件日志。
+    hit = totals['cache_hit_tokens']
+    miss = totals['cache_miss_tokens']
+    rate = hit / (hit + miss) if hit + miss > 0 else None
     payload['session'] = {
         'total_tokens': totals['input_tokens'] + totals['output_tokens'],
         'input_tokens': totals['input_tokens'],

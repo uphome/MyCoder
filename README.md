@@ -136,6 +136,14 @@ SSE 流和工作区日志。打开两个标签页后分别创建会话并发送�
 每个会话创建后工作区不可变，工作区选择会写入日志。`.sessions/<id>.jsonl` 是会话事实源，
 浏览器刷新或切换会话时会从后端日志重新投影，不依赖浏览器保存一份聊天副本。
 
+### 请求路径和吞吐
+
+模型调用使用异步 HTTP 流。工具循环会在同一回合内并行执行显式声明为无共享副作用的工具，
+同步读盘工具通过线程池离开事件循环，网络工具直接 await，不会占住事件循环等待远端响应。
+会话日志仍按事件顺序同步落盘，这是恢复和多会话隔离的耐久边界。高频模型请求使用缓存的
+消息投影和 token 账，避免长会话在每次请求前重复折叠整份日志。新版前端还会合并同一会话的
+重复历史重放请求，快速切换或重复点击不会把相同 JSONL 并行读取多次。
+
 ### 长会话不会撑爆
 
 `compaction` 把旧回合折叠成结构化 checkpoint（四步事务 + `<compacted-summary>` 标签）：
@@ -207,7 +215,7 @@ Web 端默认只绑 `127.0.0.1` 且不校验来源——**不要**把它暴露�
 ```sh
 conda run -n agent-demo python -m ruff check my_coder tests eval
 conda run -n agent-demo python -m mypy my_coder
-conda run -n agent-demo python -m pytest  # 324 个测试（4 条平台相关会 skip）
+conda run -n agent-demo python -m pytest  # 325 个测试（4 条平台相关会 skip）
 ```
 
 前端改动还要在 `web/ui/` 运行 `pnpm test && pnpm type && pnpm lint && pnpm build`。

@@ -77,3 +77,45 @@ def test_cached_access_is_flat_in_log_length():
         _ = session.events              # 热：应为 O(1)
     warm = time.perf_counter() - started
     assert warm < cold, f'热读总耗时应小于单次冷读（cold={cold:.4f}s warm={warm:.4f}s）'
+
+
+def test_derived_messages_and_usage_projections_refresh_incrementally():
+    """高频请求投影缓存命中，追加新 surface/usage 后仍能立即看到新值。"""
+    from my_coder.app.compaction import cache_hit_rate, estimate_context_tokens, session_token_totals
+
+    session = Session(id='projection-cache')
+    session.append('user/message', create_user_message([TextBlock(text='hello')]),
+                   surface_op='append')
+    first = session.derive_messages()
+    second = session.derive_messages()
+    assert first == second and first is not second
+
+    assistant = create_user_message([TextBlock(text='answer')])
+    session.append('assistant/message', {
+        'turn': 1, 'step': 1, 'message': assistant,
+        'usage': {
+            'prompt_tokens': 100, 'completion_tokens': 20,
+            'prompt_cache_hit_tokens': 80, 'prompt_cache_miss_tokens': 20,
+        },
+    }, surface_op='append')
+    assert len(session.derive_messages()) == 2
+    assert session_token_totals(session) == {
+        'input_tokens': 100, 'output_tokens': 20,
+        'cache_hit_tokens': 80, 'cache_miss_tokens': 20,
+    }
+    assert cache_hit_rate(session) == 0.8
+    assert estimate_context_tokens(session) == 100
+
+    # 最新 assistant 没有 usage 时，当前上下文回退到字符估算，但历史总账保留。
+    session.append('assistant/message', {
+        'turn': 1, 'step': 2, 'message': create_user_message([TextBlock(text='next')]),
+    }, surface_op='append')
+    assert estimate_context_tokens(session) == 7
+    assert session_token_totals(session)['input_tokens'] == 100
+
+    # 恢复走 adopt 时也必须得到同一份增量投影，不能只在 live append 路径成立。
+    replayed = Session(id='projection-cache-replayed')
+    for event in session.events:
+        replayed.adopt(event)
+    assert replayed.derive_messages() == session.derive_messages()
+    assert session_token_totals(replayed) == session_token_totals(session)

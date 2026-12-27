@@ -169,6 +169,10 @@ def last_prompt_usage(session: Session) -> dict | None:
     不能代表当前上下文（新消息追加后旧 usage 即过期）。
     返回 None 表示没有任何真实测量可用（如 fake 模式）。
     """
+    cached = getattr(session, 'last_prompt_usage', None)
+    if callable(cached):
+        return cached()
+    # 兼容只提供旧 Session 协议的测试替身。
     for event in reversed(session.events):
         if event.type != 'assistant/message':
             continue
@@ -176,7 +180,7 @@ def last_prompt_usage(session: Session) -> dict | None:
         usage = data.get('usage')
         if isinstance(usage, dict) and usage.get('prompt_tokens'):
             return usage
-        return None  # 最新一条 assistant/message 没 usage → 无真实测量
+        return None
     return None
 
 
@@ -191,6 +195,9 @@ def session_token_totals(session: Session) -> dict | None:
         某请求没报拆分就不进缓存账（学 dsh：宁缺毋滥，不拿部分数据假装完整）。
     返回 None：整场没有任何真实 usage（如 fake 模式，前端就不显示）。
     """
+    cached = getattr(session, 'usage_totals', None)
+    if callable(cached):
+        return cached()
     totals = {'input_tokens': 0, 'output_tokens': 0,
               'cache_hit_tokens': 0, 'cache_miss_tokens': 0}
     saw_usage = False

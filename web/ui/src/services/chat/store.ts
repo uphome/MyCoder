@@ -55,6 +55,8 @@ const { getState: get, setState: set } = useChatStore
 const describe = (error: unknown) => error instanceof Error ? error.message : String(error)
 const deleting = new Set<string>()
 const pendingTitles = new Map<string, Promise<void>>()
+// 快速重复点击同一会话时复用正在进行的重放请求，避免同一份 JSONL 被后端并行读取多次。
+const sessionLoads = new Map<string, Promise<api.Snapshot>>()
 let navigation = 0
 let initTask: Promise<void> | undefined
 const storageKey = 'mycoder.active'
@@ -280,7 +282,21 @@ export const selectSession = (id: string) => {
   }
   const version = navigation
   set((state) => ({ sessionCache: drop(state.sessionCache, id) }))
-  void api.openSession(id).then((snapshot) => {
+  let load = sessionLoads.get(id)
+  if (!load) {
+    load = api.openSession(id)
+    sessionLoads.set(id, load)
+    void load.then(() => {
+      if (sessionLoads.get(id) === load) {
+        sessionLoads.delete(id)
+      }
+    }, () => {
+      if (sessionLoads.get(id) === load) {
+        sessionLoads.delete(id)
+      }
+    })
+  }
+  void load.then((snapshot) => {
     const summary = get().sessions.find((item) => item.id === id)
     if (version !== navigation || !summary || snapshot.id !== id) {
       return

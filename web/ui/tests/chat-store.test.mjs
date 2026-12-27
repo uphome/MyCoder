@@ -59,6 +59,24 @@ test('快速切换时较慢的旧响应不能覆盖当前会话或重新填充�
   assert.equal(state().loadError, '')
 })
 
+test('重复点击同一会话只复用一条历史重放请求', async (t) => {
+  prepare(t)
+  const slow = Promise.withResolvers()
+  let calls = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    assert.equal(url, '/sessions/b/switch')
+    calls += 1
+    return slow.promise
+  })
+  selectSession('b')
+  selectSession('b')
+  assert.equal(calls, 1)
+  slow.resolve(Response.json(snapshot('b')))
+  await setImmediate()
+  assert.equal(state().activeId, 'b')
+  assert.equal(state().sessionCache.b.id, 'b')
+})
+
 test('发送被拒绝时撤销回显，保留失败原文和刚写的新草稿', async (t) => {
   prepare(t)
   const slow = Promise.withResolvers()

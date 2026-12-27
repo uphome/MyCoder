@@ -55,6 +55,17 @@ class Session:
         # `events` 的按变更缓存（issue #46 ②）：`None` = 脏，下次访问重建一次。
         # 失效点只有两个（`append` / `adopt`）——`_log` 没有别的写入者。
         self._events_cache: tuple[SessionEvent, ...] | None = None
+        # 模型可见消息的投影缓存。每次请求都需要这份历史，重复从 surface 逐条折叠
+        # 会让长会话在真正调用 API 前越来越慢。消息对象本身是 frozen 值对象，缓存
+        # 只保存元组，调用方仍拿到新的 list，不能通过返回值改写缓存。
+        self._derived_cache: tuple[Message, ...] | None = None
+        # usage 账本在追加/重放时增量维护，避免每个 turn/end 重扫整份日志。
+        self._usage_totals = {
+            'input_tokens': 0, 'output_tokens': 0,
+            'cache_hit_tokens': 0, 'cache_miss_tokens': 0,
+        }
+        self._saw_usage = False
+        self._last_prompt_usage: dict | None = None
         # seq → 事件（issue #46 ③）：**只在日志稀疏时才需要**。
         # "跳帧重放"打开的会话里 seq 不连续（保留 3 与 10644、跳掉中间），`_log[seq]` 会越界。
         # 但**稠密会话绝不能为此再存一份映射**（那等于每个事件两份内存，与省内存的初衷相反），
@@ -216,6 +227,10 @@ class Session:
         第二次压缩的区间会把范围里的无关节点误吞（演示见测试）。用两端 seq
         在 surface 中的索引定位连续段，就能正确处理嵌套/连续多次 replace。
         """
+        if event.type == 'assistant/message':
+            self._update_usage(event)
+        if event.surface_op in ('append', 'replace'):
+            self._derived_cache = None
         if event.surface_op == 'append':
             self._surface.append(event.seq)
             return
@@ -230,6 +245,27 @@ class Session:
         del self._surface[start_idx:end_idx + 1]
         self._surface.insert(start_idx, event.seq)
 
+    def _update_usage(self, event: SessionEvent) -> None:
+        """在追加/重放 assistant/message 时更新 token 投影缓存。"""
+        data = event.data if isinstance(event.data, dict) else {}
+        usage = data.get('usage')
+        if not isinstance(usage, dict):
+            self._last_prompt_usage = None
+            return
+        prompt = usage.get('prompt_tokens')
+        output = usage.get('completion_tokens')
+        if isinstance(prompt, (int, float)) and prompt >= 0:
+            self._usage_totals['input_tokens'] += int(prompt)
+            if isinstance(output, (int, float)) and output >= 0:
+                self._usage_totals['output_tokens'] += int(output)
+            hit = usage.get('prompt_cache_hit_tokens')
+            miss = usage.get('prompt_cache_miss_tokens')
+            if isinstance(hit, (int, float)) and isinstance(miss, (int, float)):
+                self._usage_totals['cache_hit_tokens'] += int(hit)
+                self._usage_totals['cache_miss_tokens'] += int(miss)
+            self._saw_usage = True
+        self._last_prompt_usage = usage if usage.get('prompt_tokens') else None
+
     def derive_messages(self) -> list[Message]:
         """模型可见的消息历史：按 surface 顺序折叠，每个节点投影一次。
 
@@ -237,19 +273,31 @@ class Session:
         注意 assistant/message 的空 content 会被跳过——
         比如 finish_reason=length 但没有任何输出时，不产生模型消息。
         """
-        out: list[Message] = []
-        for seq in self._surface:
-            event = self.by_seq(seq)
-            if event.type == 'user/message':
-                out.append(cast(Message, event.data))
-            elif event.type == 'assistant/message':
-                # assistant/message 的 data = {'message': Message}——表面上的入口点
-                message = cast(dict, event.data)['message']
-                if message.content:
-                    out.append(message)
-            elif event.type == 'tool/result':
-                out.append(cast(Message, event.data))
-        return out
+        if self._derived_cache is None:
+            out: list[Message] = []
+            for seq in self._surface:
+                event = self.by_seq(seq)
+                if event.type == 'user/message':
+                    out.append(cast(Message, event.data))
+                elif event.type == 'assistant/message':
+                    # assistant/message 的 data = {'message': Message}——表面上的入口点
+                    message = cast(dict, event.data)['message']
+                    if message.content:
+                        out.append(message)
+                elif event.type == 'tool/result':
+                    out.append(cast(Message, event.data))
+            self._derived_cache = tuple(out)
+        return list(self._derived_cache)
+
+    def usage_totals(self) -> dict | None:
+        """返回会话级 token 账的快照，追加事件时增量维护。"""
+        if not self._saw_usage:
+            return None
+        return dict(self._usage_totals)
+
+    def last_prompt_usage(self) -> dict | None:
+        """返回最近一条 assistant/message 的 prompt usage 快照。"""
+        return dict(self._last_prompt_usage) if self._last_prompt_usage is not None else None
 
     def request_header(self) -> dict | None:
         """最后一次请求配置快照——resume 时恢复"上次用什么模型"。"""
