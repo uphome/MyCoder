@@ -19,6 +19,8 @@ import asyncio
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from my_coder.runtime.loop import _run_one
 from my_coder.state.inbox import Inbox
 from my_coder.state.jobs import JobRegistry, build_jobs_status
@@ -317,6 +319,130 @@ def test_job_output_rejects_string_wait_and_does_not_block(tmp_path):
     assert not quick.is_error, quick.content
     assert elapsed < 1.0, f'wait="false" 不该阻塞（实际 {elapsed:.1f}s）'
     assert bad.is_error and 'wait must be a boolean' in bad.content
+
+
+def test_job_output_wait_propagates_cancellation(tmp_path):
+    """等待后台任务时取消当前回合，取消必须传出而不能被 job_output 吞掉。"""
+    agent, _ = _agent(tmp_path)
+
+    async def scenario():
+        started = asyncio.Event()
+
+        async def work():
+            started.set()
+            await asyncio.Event().wait()
+
+        job = agent.jobs.start(session_id=agent.session.id, tool='fake', label='slow',
+                               work=work)
+        await started.wait()
+        spec = agent.tools.get('job_output')
+        waiting = asyncio.create_task(
+            spec.execute({'job_id': job.id, 'wait': True, 'timeout_ms': 60_000}, agent, None))
+        await asyncio.sleep(0)  # 读者已经进入 collect，后台等待事件不会自行结束。
+        waiting.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await waiting
+        assert job.status == 'running' and not job.task.done()
+        assert agent.jobs.cancel(job.id)
+        await job.task
+        assert job.status == 'killed'
+
+    asyncio.run(scenario())
+
+
+def test_background_task_cancellation_is_settled_as_killed(tmp_path):
+    """后台任务自己收到取消时，注册表要收口状态，不能把 CancelledError 留给读者。"""
+    agent, _ = _agent(tmp_path)
+
+    async def cancelled_work():
+        await asyncio.sleep(0)
+        raise asyncio.CancelledError
+
+    async def scenario():
+        job = agent.jobs.start(session_id=agent.session.id, tool='fake', label='cancelled',
+                               work=cancelled_work)
+        await asyncio.wait_for(asyncio.shield(job.task), 5)
+        output = await agent.jobs.collect(job.id, wait=True, timeout_ms=100)
+        return job, output
+
+    job, (collected, delta) = asyncio.run(scenario())
+    assert collected is job
+    assert delta == ''
+    assert job.status == 'killed'
+    assert job.detail == 'cancelled'
+
+
+@pytest.mark.parametrize('adopted', [False, True])
+async def test_kill_before_job_driver_runs_records_one_result(tmp_path, adopted):
+    """同一轮调度中启动后立刻取消。结果、通知各一次，重放时不用再补记。"""
+    from my_coder.runtime.loop import _record_job_start, _settle_notice
+
+    agent, notices = _agent(tmp_path)
+    session = agent.session
+    path = tmp_path / 'jobs.jsonl'
+    session.bind_store(path)
+    call = _call('instant', 'read_file')
+    started = asyncio.Event()
+
+    async def work():
+        started.set()
+        await asyncio.Event().wait()
+
+    options = dict(session_id=session.id, tool=call.name, label='instant',
+                   on_settle=_settle_notice(agent, call))
+    if adopted:
+        pending = asyncio.create_task(work())
+        await started.wait()  # 前台工具已经启动，接管它的包装任务还没开始跑。
+        job = agent.jobs.adopt(task=pending, **options)
+    else:
+        job = agent.jobs.start(work=work, **options)
+    _record_job_start(agent, call, job)
+    # 这里不能先让出事件循环。曾经直接取消了没进过 try/finally 的包装任务。
+    assert agent.jobs.cancel(job.id)
+    assert not agent.jobs.cancel(job.id)
+    collected, delta = await agent.jobs.collect(job.id, wait=True, timeout_ms=1000)
+    assert collected is job and delta == ''
+    assert job.status == 'killed' and job.detail == 'cancelled'
+    if adopted:
+        assert pending.cancelled()
+    else:
+        assert not started.is_set()
+    assert len(notices) == 1 and 'killed' in notices[0] and 'job_output' in notices[0]
+    replayed = Session.from_path(path)
+    results = [event.data for event in replayed.events if event.type == 'tool/background/result']
+    assert [(result['job_id'], result['status']) for result in results] == [(job.id, 'killed')]
+    assert build_jobs_status(replayed) is None
+    assert repair_background_jobs(replayed) == ()
+
+
+async def test_kill_cannot_discard_a_finished_adopted_result(tmp_path):
+    """超时转后台前后工具刚好完成时，尚未运行的包装协程仍须交付真实结果。"""
+    agent, _ = _agent(tmp_path)
+    pending = asyncio.create_task(_done('已完成'))
+    await pending
+    job = agent.jobs.adopt(session_id=agent.session.id, tool='read_file', label='', task=pending)
+    assert not agent.jobs.cancel(job.id)
+    _, delta = await agent.jobs.collect(job.id, wait=True, timeout_ms=1000)
+    assert job.status == 'completed' and delta == '已完成'
+
+
+@pytest.mark.parametrize('adopted', [False, True])
+async def test_background_outcomes_keep_errors_and_empty_output(tmp_path, adopted):
+    """显式后台与超时接管共用成败判据，空正文不能变成 ToolOutcome 的对象表示。"""
+    agent, _ = _agent(tmp_path)
+    for outcome, status in ((ToolOutcome('失败', is_error=True), 'failed'),
+                            (ToolOutcome(''), 'completed'), (ToolOutcome('', is_error=True), 'failed')):
+        async def work(result=outcome):
+            return result
+
+        options = dict(session_id=agent.session.id, tool='read_file', label='')
+        if adopted:
+            job = agent.jobs.adopt(task=asyncio.create_task(work()), **options)
+        else:
+            job = agent.jobs.start(work=work, **options)
+        collected, delta = await agent.jobs.collect(job.id, wait=True, timeout_ms=1000)
+        assert collected is job and job.status == status
+        assert delta == job.output == outcome.content
 
 
 def test_settle_notice_steers_while_running_and_follows_up_when_idle(tmp_path):

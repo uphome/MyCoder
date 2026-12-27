@@ -163,6 +163,136 @@ def test_web_session_management(tmp_path):
     assert client.post('/sessions/%2e%2e%2fdelete').status_code in (400, 404)
 
 
+def test_web_delete_can_switch_focus_and_forgets_deleted_seat(tmp_path):
+    """显式允许切换时才能删焦点，删除的会话不能再从内存读到或被改名复活。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    client = TestClient(web.app)
+    sid = client.post('/sessions/new').json()['id']
+    deleted = client.post(f'/sessions/{sid}/delete?switch_if_active=true')
+    assert deleted.json() == {'deleted': sid, 'current_sid': 'web'}
+    assert client.get('/history').json()['id'] == 'web'
+    assert sid not in web.state.seats
+    assert client.get('/history', params={'sid': sid}).status_code == 404
+    assert client.post(f'/sessions/{sid}/title', json={'title': '迟到'}).status_code == 404
+    assert not (tmp_path / 'sess' / f'{sid}.jsonl').exists()
+
+    # 剩最后一个会话时才需要新建，焦点别名与新席位必须保持一致。
+    last = client.post('/sessions/web/delete?switch_if_active=true').json()
+    current = web.state.seats[last['current_sid']]
+    assert last['deleted'] == 'web' and current.sid != 'web'
+    assert web.state.agent is current.agent and web.state.session is current.session
+    assert [item['id'] for item in client.get('/sessions').json()] == [current.sid]
+
+
+async def test_web_delete_protects_busy_seats_and_background_jobs(tmp_path):
+    """焦点切走也不代表会话空闲，后台工具的结果仍要落到这个日志中。"""
+    from my_coder import web
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess', max_open_seats=2)
+    seat = web.state.seats['web']
+    transport = httpx.ASGITransport(app=web.app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        await client.post('/sessions/new')
+        seat.agent.phase = 'running'
+        assert (await client.post('/sessions/web/delete')).status_code == 409
+        seat.agent.phase = 'idle'
+        seat.approvals['pending'] = asyncio.get_running_loop().create_future()
+        assert (await client.post('/sessions/web/delete')).status_code == 409
+        seat.approvals.pop('pending').cancel()
+        release = asyncio.Event()
+        job = seat.agent.jobs.start(session_id='web', tool='read_file', label='', work=release.wait)
+        try:
+            await client.post('/sessions/new')
+            assert web.state.seats['web'] is seat
+            assert (await client.post('/sessions/web/delete')).status_code == 409
+            assert (tmp_path / 'sess' / 'web.jsonl').is_file()
+        finally:
+            release.set()
+            await job.task
+        assert (await client.post('/sessions/web/delete')).status_code == 200
+
+
+def test_web_chat_rejects_bad_session_before_opening_a_log(tmp_path):
+    """不允许错误格式的 sid 弄错工作区，或让坏请求产生空会话。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    client = TestClient(web.app)
+    for sid in ('../outside', 'nested/id', 'nested\\id', '', '   ', [], 0, None):
+        assert client.post('/chat', json={'sid': sid, 'message': 'hi'}).status_code == 400
+    assert client.post('/chat', json={'sid': 'bad', 'message': 1}).status_code == 400
+    assert client.post('/chat', json={'sid': 'bad', 'message': 'hi', 'request_id': 1}).status_code == 400
+    assert client.post('/chat', json={'message': 'hi', 'require_existing': True}).status_code == 400
+    for value in (None, 0, 1, 'false'):
+        body = {'sid': 'bad', 'message': 'hi', 'require_existing': value}
+        assert client.post('/chat', json=body).status_code == 400
+    assert client.post('/chat', json=[]).status_code == 400
+    assert client.post('/chat', content=b'{').status_code == 400
+    assert not (tmp_path / 'outside.jsonl').exists()
+    assert list(web.state.seats) == ['web']
+    assert client.get('/history').json()['history'] == []
+
+
+def test_web_chat_reopens_evicted_sessions_without_recreating_deleted_ones(tmp_path):
+    """旧标签页还记着自选工作区，删除后不能把迟到的请求发到默认目录。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+
+    custom = tmp_path / 'project'
+    custom.mkdir()
+    directory = tmp_path / 'sess'
+    web.init_web(tmp_path, fake=True, sessions_dir=directory)
+    client = TestClient(web.app)
+    sid = client.post('/sessions/new', json={'workspace': str(custom)}).json()['id']
+    message = {'sid': sid, 'message': '读文件', 'require_existing': True}
+
+    # 只丢了内存席位，磁盘日志仍在，应当按日志恢复工作区。
+    web.init_web(tmp_path, fake=True, sessions_dir=directory)
+    assert sid not in web.state.seats
+    assert client.post('/chat', json=message).status_code == 200
+    assert web.state.seats[sid].args.workspace == custom.resolve()
+
+    assert client.post(f'/sessions/{sid}/delete').status_code == 200
+    assert client.post('/chat', json=message).status_code == 404
+    assert sid not in web.state.seats
+    assert not (directory / f'{sid}.jsonl').exists()
+    assert client.get('/history').json()['history'] == []
+    # 老客户端仍可用新 id 首次发送，不必事先调 /sessions/new。
+    legacy = {'sid': 'legacy', 'message': '旧客户端', 'require_existing': False}
+    assert client.post('/chat', json=legacy).status_code == 200
+
+
+async def test_web_auto_title_cannot_overwrite_a_rename_or_restore_a_deleted_log(tmp_path):
+    """自动起名是后台请求，完成时必须确认目标仍是原来的无标题席位。"""
+    from my_coder import web
+
+    class TitleLlm:
+        async def stream(self, request):
+            yield StreamChunk(text='自动标题', finish_reason='stop')
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    transport = httpx.ASGITransport(app=web.app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        seat = web.state.seats['web']
+        seat.agent.llm = TitleLlm()
+        await client.post('/sessions/web/title', json={'title': '手动标题'})
+        await web.titles.auto_title(seat, '测试输入')
+        assert (await client.get('/sessions')).json()[0]['title'] == '手动标题'
+        sid = (await client.post('/sessions/new')).json()['id']
+        removed = web.state.seats[sid]
+        removed.agent.llm = TitleLlm()
+        assert (await client.post(f'/sessions/{sid}/delete?switch_if_active=true')).status_code == 200
+        await web.titles.auto_title(removed, '测试输入')
+        assert not (tmp_path / 'sess' / f'{sid}.jsonl').exists()
+
+
 def test_web_session_title_endpoint(tmp_path):
     """手动改名：append session/title（user）→ 列表 summary 以标题优先，重放可恢复。"""
     from fastapi.testclient import TestClient
@@ -293,6 +423,7 @@ def test_web_checkpoint_role_and_context_payload(tmp_path):
 
     from my_coder import web
     from my_coder.values.messages import TextBlock, create_user_message
+    from my_coder.web.payload import event_to_payload
 
     web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
     client = TestClient(web.app)
@@ -308,9 +439,13 @@ def test_web_checkpoint_role_and_context_payload(tmp_path):
     s.append('turn/start', {'turn': 2})
     cp_text = ('This is an automatically generated checkpoint…\n\n'
                '<compacted-summary>\n## 主要请求\n- 重构\n## 下一步\n1. 测试\n</compacted-summary>')
-    s.append('user/message', create_user_message([TextBlock(text=cp_text)]),
-             surface_op='replace', shadowed=(q1.seq, q1.seq))
-    s.append('user/message', create_user_message([TextBlock(text='继续')]), surface_op='append')
+    cp = s.append('user/message', create_user_message([TextBlock(text=cp_text)]),
+                  surface_op='replace', shadowed=(q1.seq, q1.seq))
+    # 真人讨论摘要格式时会引用同样的标签，刷新页面后仍要显示用户气泡。
+    question = '请解释 <compacted-summary> 标签的用途'
+    user = s.append('user/message', create_user_message([TextBlock(text=question)]),
+                    surface_op='append')
+    assert event_to_payload(user)['type'] == 'user_message'
 
     hist = client.get('/history').json()
     roles = [m['role'] for m in hist['history']]
@@ -322,6 +457,11 @@ def test_web_checkpoint_role_and_context_payload(tmp_path):
     # 卡片要能说出"模型现在看不到哪一段"（这就是压缩的可见边界）
     assert checkpoint['hidden'] == [q1.seq, q1.seq]
     assert '<compacted-summary>' in checkpoint['text']
+    assert hist['history'][2]['text'] == question
+    assert event_to_payload(cp) == {
+        'type': 'checkpoint', 'seq': checkpoint['seq'], 'text': checkpoint['text'],
+        'hidden': tuple(checkpoint['hidden']),
+    }
     assert hist['context'] is not None              # 上下文 payload 存在
     assert 'window' in hist['context'] and 'percent' in hist['context']
     # fake 模式无真实 usage → 不带 session 累计账（前端隐藏命中/消耗标签）
@@ -423,6 +563,8 @@ def test_web_manual_compact_endpoint(tmp_path):
                 return
             yield StreamChunk(text='回答', finish_reason='stop')
     agent.llm = CompactLlm()
+    for raw in (b'null', b'[]', b'\xff'):
+        assert client.post('/compact', content=raw).status_code == 400
 
     def user(t): return create_user_message([TextBlock(text=t)])
     s.append('turn/start', {'turn': 1})
@@ -819,6 +961,12 @@ async def test_web_agent_startup_approval_reaches_sse_stream(tmp_path):
                 'agent 启动时 seat.queue 还没挂上：审批钩子看到 queue=None 会静默拒绝，'
                 '请求根本到不了前端（旧实现把赋值写在 sse_stream() 生成器体内）')
             assert approval_registered.is_set(), '审批请求没有进入等待表（钩子静默拒绝了）'
+            # 另一个标签页不能覆盖这条流的审批队列，也不能趁等待期间删掉当前会话。
+            duplicate = await asyncio.wait_for(
+                client.post('/chat', json={'sid': 'web', 'message': '第二个请求'}), timeout=3)
+            assert duplicate.status_code == 409
+            assert seat.queue is stub.queue_at_startup
+            assert (await client.post('/sessions/web/delete?switch_if_active=true')).status_code == 409
             # 走真实路由批准：能 200 找到这个 Future，就证明请求真的在等人工响应
             respond = await client.post('/approval/respond',
                                         json={'id': pending['id'], 'approved': True})
@@ -845,6 +993,40 @@ async def test_web_agent_startup_approval_reaches_sse_stream(tmp_path):
     assert not seat.approvals, '审批结束后 Future 必须从等待表清掉'
     # finally 的清理判据不变：流结束后队列已摘掉
     assert seat.queue is None
+
+
+@pytest.mark.parametrize('disconnect_at', ['http.response.start', 'http.response.body'])
+async def test_web_sse_send_failure_releases_stream_immediately(tmp_path, disconnect_at):
+    """在响应头或第一帧发送时断线，即使响应对象还存活，也必须立即让出席位。"""
+    from starlette.requests import ClientDisconnect, Request
+
+    from my_coder import web
+    from my_coder.web.app import chat
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    seat = web.state.seats['web']
+    scope = {'type': 'http', 'asgi': {'spec_version': '2.4'}}
+
+    async def receive():
+        return {'type': 'http.request', 'body': b'{"sid":"web","message":"hello"}'}
+
+    async def send(item):
+        if item['type'] == disconnect_at:
+            raise OSError('客户端已断开')
+
+    response = await chat(Request(scope, receive))
+    with pytest.raises(ClientDisconnect):
+        await response(scope, receive, send)
+    await asyncio.wait_for(seat.agent.when_idle(), timeout=3)
+    assert seat.is_idle()
+    # 老生成器可能很晚才被关闭。它的 finally 不得拆掉新请求的队列或取消新回合。
+    retry = await chat(Request(scope, receive))
+    new_queue = seat.queue
+    await response.body_iterator.aclose()
+    assert new_queue is not None and seat.queue is new_queue
+    frames = [json.loads(frame.removeprefix('data: ')) async for frame in retry.body_iterator]
+    assert frames[-1]['type'] == 'turn_end'
+    assert seat.is_idle()
 
 
 @pytest.mark.asyncio
@@ -1109,6 +1291,8 @@ def test_web_workspace_validation_and_immutability(tmp_path):
     not_dir = client.post('/sessions/new', json={'workspace': str(a_file)})
     assert not_dir.status_code == 400
     assert 'not a directory' in not_dir.json()['detail']
+    assert [item['id'] for item in client.get('/sessions').json()] == ['web']
+    assert web.state.current_sid == 'web'
 
     # 空串等价于"不选"→ 宿主默认（前端清空输入框也走这条）
     blank = client.post('/sessions/new', json={'workspace': '   '})
@@ -1118,6 +1302,9 @@ def test_web_workspace_validation_and_immutability(tmp_path):
     # 已有会话的工作区固定：想换就新建对话（直接调 seat API 验这条守卫）
     sid = client.post('/sessions/new').json()['id']
     seat = _open_seat(sid, allow_missing=False)
+    # 全空白仍表示“没有重新选择”，不能因为工作区已固定就误报 400。
+    same = _open_seat(sid, allow_missing=False, workspace='   ')
+    assert same is seat
     with pytest.raises(HTTPException) as error:
         _open_seat(sid, allow_missing=False, workspace=str(root_b))
     assert error.value.status_code == 400
@@ -1296,7 +1483,9 @@ def test_web_new_session_rejects_non_string_workspace(tmp_path):
     client = TestClient(web.app)
     before = len(client.get('/sessions').json())
 
-    for bad in (123, True, ['x'], {'path': 'x'}):
+    for raw in (b'null', b'[]', b'\xff'):
+        assert client.post('/sessions/new', content=raw).status_code == 400
+    for bad in (None, 123, True, ['x'], {'path': 'x'}):
         response = client.post('/sessions/new', json={'workspace': bad})
         assert response.status_code == 400, bad
         assert 'must be a string' in response.json()['detail']
@@ -1346,6 +1535,75 @@ def test_web_new_session_ids_do_not_collide_within_a_second(tmp_path, monkeypatc
     (sessions_dir / f'{second}.jsonl').touch()
     assert client.post('/sessions/new').json()['id'] == 'web-1700000000-3'
     assert len(client.get('/sessions').json()) == 4  # 'web' + 三个新会话，都在列表里
+
+    # 原标签页仍拿着第一个编号，删除后不能把它分配给其他项目。
+    assert client.post(f'/sessions/{first}/delete').status_code == 200
+    elsewhere = tmp_path / 'other'
+    elsewhere.mkdir()
+    fresh = client.post('/sessions/new', json={'workspace': str(elsewhere)}).json()
+    assert fresh['id'] == 'web-1700000000-4'
+    late = client.post('/chat', json={'message': '旧页迟到', 'sid': first, 'require_existing': True})
+    assert late.status_code == 404
+    assert client.get('/history').json()['history'] == []
+
+
+def test_web_session_id_spelling_matches_the_file_system(tmp_path):
+    """大小写不敏感的文件系统中，别名不能建立第二个席位或绕过正在运行的席位。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+
+    logs = tmp_path / 'logs'
+    web.init_web(tmp_path, fake=True, sessions_dir=logs)
+    client = TestClient(web.app)
+    alias = logs / 'WEB.jsonl'
+    if not alias.exists():
+        # 大小写敏感时两个名字本来就相互独立。
+        assert client.post('/chat', json={'sid': 'WEB', 'message': '另一个会话'}).status_code == 200
+        assert web.state.seats['WEB'] is not web.state.seats['web']
+        assert client.get('/history').json()['history'] == []
+        return
+    before = alias.read_bytes()
+    assert client.post('/sessions/WEB/switch').status_code == 409
+    assert client.post('/chat', json={'sid': 'WEB', 'message': '不能写'}).status_code == 409
+    assert client.post('/sessions/WEB/title', json={'title': '不能改名'}).status_code == 409
+    assert client.post('/sessions/WEB/delete').status_code == 409
+    assert list(web.state.seats) == ['web']
+    assert alias.read_bytes() == before
+
+
+async def test_web_new_session_retries_when_two_workers_choose_the_same_id(tmp_path, monkeypatch):
+    """两个并行请求先选中同一个候选 id，再一起进入线程池，确定性地覆盖冲突重试。"""
+    import importlib
+
+    from my_coder import web
+
+    routes = importlib.import_module('my_coder.web.app')
+    original = routes._offload
+    both_ready = asyncio.Event()
+    candidates = []
+
+    async def together(function, sid, **kwargs):
+        candidates.append(sid)
+        if len(candidates) == 2:
+            both_ready.set()
+        await asyncio.wait_for(both_ready.wait(), timeout=3)
+        return await original(function, sid, **kwargs)
+
+    monkeypatch.setattr('time.time', lambda: 1_700_000_000.0)
+    monkeypatch.setattr(routes, '_offload', together)
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    roots = [tmp_path / 'a', tmp_path / 'b']
+    for root in roots:
+        root.mkdir()
+    transport = httpx.ASGITransport(app=web.app)
+    async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        responses = await asyncio.gather(*(
+            client.post('/sessions/new', json={'workspace': str(root)}) for root in roots
+        ))
+    assert candidates == ['web-1700000000', 'web-1700000000', 'web-1700000000-2']
+    assert {response.json()['id'] for response in responses} == set(candidates)
+    assert [response.json()['workspace'] for response in responses] == [str(root.resolve()) for root in roots]
 
 
 # ---------------------------------------------------------------------------

@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Python 实现的本地编码 agent 框架（教学 + 个人工具）：日志是唯一事实源，分层与不变式由测试守着"
 readme = "README.md"
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = "MIT"
 dependencies = [
     "httpx>=0.27",
     "fastapi>=0.141",
@@ -28,12 +28,25 @@ my-coder = "my_coder.cli:main"
 my-coder-web = "my_coder.web.app:main"
 
 [tool.setuptools.packages.find]
-include = ["my_coder*"]
+include = ["my_coder*", "web*"]
 
 [tool.setuptools.package-data]
 # 随包发布 agent 自带技能（bundled）：装到别的环境也要在（否则"自带能力"只在源码
 # checkout 里成立）。workspace 技能不在这里——它们属于项目，不属于这个包。
 my_coder = ["bundled_skills/*.md"]
+# Web 入口运行期直接托管这些静态文件。把它们放进 wheel，安装后的包也能使用 `/ui/`。
+web = [
+    "index.html",
+    "vendor/*",
+    "ui/LICENSE",
+    "ui/dist/LICENSE",
+    "ui/dist/index.html",
+    "ui/dist/static/css/*",
+    "ui/dist/static/css/async/*",
+    "ui/dist/static/js/*",
+    "ui/dist/static/js/async/*",
+    "ui/dist/static/media/*",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

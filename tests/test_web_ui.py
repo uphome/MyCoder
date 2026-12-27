@@ -10,6 +10,7 @@ M0 的判断标准只有三条，但都必须钉住：
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -45,6 +46,28 @@ def test_ui_is_served_or_explains_how_to_build():
     assert 'id="root"' in response.text, 'React 挂载点必须在'
 
 
+def test_root_prefers_component_ui_when_built():
+    """构建产物存在时根入口应落到 `/ui/`，确保用户默认复用新版前端。"""
+    response = _client().get('/', follow_redirects=False)
+    if not _DIST_INDEX.is_file():
+        assert response.status_code == 200
+        assert 'html' in response.headers.get('content-type', '')
+        return
+    assert response.status_code == 307
+    assert response.headers['location'] == '/ui/'
+
+
+def test_legacy_page_remains_available_and_is_used_without_a_build(tmp_path, monkeypatch):
+    """保留旧版入口，即使构建产物暂时缺失，用户仍能进入会话。"""
+    import importlib
+
+    client = _client()
+    expected = (_ROOT / 'web' / 'index.html').read_bytes()
+    assert client.get('/legacy').content == expected
+    monkeypatch.setattr(importlib.import_module('my_coder.web.app'), '_UI_DIST', tmp_path)
+    assert client.get('/', follow_redirects=False).content == expected
+
+
 def test_ui_ships_relative_asset_paths():
     """产物必须用**相对**路径：托管在 /ui/ 下时 `static/...` 能正确解析。"""
     if not _DIST_INDEX.is_file():
@@ -52,6 +75,12 @@ def test_ui_ships_relative_asset_paths():
     html = _DIST_INDEX.read_text(encoding='utf-8')
     assert 'src="static/js/main' in html, html
     assert 'src="/static/' not in html, '绝对路径会在 /ui/ 前缀下 404'
+    client = _client()
+    assets = re.findall(r'(?:src|href)="(static/[^"]+)"', html)
+    assert any(path.endswith('.css') for path in assets)
+    for path in assets:
+        response = client.get(f'/ui/{path}')
+        assert response.status_code == 200 and response.content, path
 
 
 def test_models_probe_shape():

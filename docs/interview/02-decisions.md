@@ -207,14 +207,15 @@
   与常驻上限（LRU 只释放空闲会话）。
 - **证据**：`my_coder/web/state.py`、`web/sessions.py`、`docs/notes/implemented/feature/2026-10-03-seat-eviction.md`。
 
-### 20. 前端 nodes 投影：DOM 不是状态
+### 20. 前端投影：DOM 不是状态
 
 - **问题**：实时 SSE 与历史加载要不要共用一套渲染逻辑？
 - **否决**：实时路径直接长 DOM、历史路径另铺一套（旧实现）。
 - **理由**：两套路径产出必然不一致（重开会话时插队消息渲染成独立回合、助手消息渲染不出来）。
-  现在 `nodes` 数组是唯一事实源，实时帧与 `/history` 都喂进同一套构建逻辑。
-- **代价**：需要 `(turn, step)` 结构标记、`rpc_id` 原子交接、`partialRender` 降级为纯渲染优化。
-- **证据**：`web/index.html`、`docs/subsystems/web-projection.md`。
+  现在 `projection.ts` 把实时帧与 `/history` 转成同一套消息结构，DOM 只负责渲染。
+- **代价**：需要 `rpc_id` 原子交接、工具 `call_id` 配对，以及流式消息的局部复制。
+- **证据**：`web/ui/src/services/chat/projection.ts`、`web/ui/src/services/chat/store.ts`、
+  `docs/subsystems/web-projection.md`。
 
 ### 21. 门禁写成测试，不写成文档
 

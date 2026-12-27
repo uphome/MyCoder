@@ -323,6 +323,27 @@ def test_checkpoint_is_not_counted_as_a_user_message(tmp_path):
     assert row_from_session(session).user_messages == 3, '内存兜底同理'
 
 
+def test_quoting_checkpoint_tag_is_still_a_real_user_message(tmp_path):
+    """讨论压缩协议的原始问题要出现在摘要、清单和明细里，合成摘要不能冒充提问。"""
+    path = tmp_path / 'quoted.jsonl'
+    session = Session(id='quoted')
+    session.bind_store(path)
+    session.append('turn/start', {'turn': 1})
+    question = '请解释 <compacted-summary> 标签的用途'
+    user = session.append('user/message', create_user_message([TextBlock(text=question)]),
+                          surface_op='append')
+    session.append('user/message', create_user_message([TextBlock(text='无标签的合成摘要')]),
+                   surface_op='replace', shadowed=(user.seq, user.seq))
+    session.append('turn/end', {'turn': 1, 'reason': 'completed'})
+    disk = scan_sessions(tmp_path)[0]
+    memory = row_from_session(session)
+    assert disk.user_messages == memory.user_messages == 1
+    assert disk.summary == memory.summary == question
+    assert build_turns(session)[0].user_texts == (question,)
+    detail = render_turn(session, 1)
+    assert question in detail and '无标签的合成摘要' not in detail
+
+
 def test_session_index_uses_memory_for_the_current_session(tmp_path):
     """审核发现：L0 每请求会**重扫当前会话的整个日志**（它每请求都在变，缓存必失效）。
 
@@ -367,6 +388,28 @@ async def test_legacy_session_without_workspace_follows_host_default(tmp_path):
     agent = SimpleNamespace(session=inside)
     allowed = await registry.execute('session_manifest', {'session_id': 'legacy'}, agent)
     assert not allowed.is_error
+
+
+async def test_custom_web_seat_cannot_recall_default_workspace_legacy_sessions(tmp_path):
+    """真实装配也要保留宿主默认目录。切到另一个项目不应改变旧日志的归属。"""
+    from my_coder import web
+    from my_coder.web.sessions import open_session_seat
+
+    sessions_dir = tmp_path / 'sessions'
+    workspace = tmp_path / 'custom'
+    workspace.mkdir()
+    web.init_web(tmp_path, fake=True, sessions_dir=sessions_dir)
+    _compacted_session('legacy', store=sessions_dir / 'legacy.jsonl')
+    original = web.state.agent
+    other = open_session_seat('other', allow_missing=True, workspace=workspace, focus=True).agent
+    assert 'legacy' in dict(original.runtime_status.collect(original.session))['sessions']
+    assert 'legacy' not in dict(other.runtime_status.collect(other.session)).get('sessions', '')
+    for tool, args in [('session_manifest', {}), ('read_turn', {'turn': 1})]:
+        request = {'session_id': 'legacy', **args}
+        denied = await other.tools.execute(tool, request, other)
+        assert denied.is_error and 'another workspace' in denied.content
+        allowed = await original.tools.execute(tool, request, original)
+        assert not allowed.is_error and '先探索这个项目' in allowed.content
 
 
 def test_read_turn_trace_scope_adds_reasoning():
@@ -519,6 +562,7 @@ async def test_recall_tools_reject_mistyped_arguments(tmp_path):
         ('read_turn', {'turn': 1, 'scope': 0}),
         ('read_turn', {'turn': True}),
         ('read_turn', {'turn': 1, 'step': '1'}),
+        ('read_turn', {'turn': 1, 'offset': 0}),
         ('session_manifest', {'include_shadowed': 'false'}),
         ('session_manifest', {'with_commands': 1}),
     ):

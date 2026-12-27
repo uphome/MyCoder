@@ -20,19 +20,34 @@ import argparse
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterable, Callable
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, Response, StreamingResponse
+from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
+from starlette.types import Receive, Scope, Send
 
 from ..app.compaction import run_compaction, select_compact_range
 from ..app.constants import READONLY_CLOSE_AT, READONLY_NUDGE_AT
 from ..app.factory import load_env
-from ..tools.todo import fold_todos
-from .payload import context_payload, event_to_payload, first_text_of, history_payloads, queue_rows
-from .sessions import append_title, open_session, open_session_seat, scan_sessions, spawn, validate_sid
+from .payload import event_to_payload, first_text_of, queue_rows
+from .sessions import (
+    SessionIdInUse,
+    append_title,
+    claim_stream,
+    delete_session_file,
+    open_session,
+    open_session_seat,
+    scan_sessions,
+    session_activity,
+    session_snapshot,
+    spawn,
+    validate_sid,
+)
+from .sessions import end_compaction as _end_compaction
+from .sessions import try_begin_compaction as _try_begin_compaction
 from .state import state
 from .titles import auto_title, clean_title, first_user_message_just_landed
 
@@ -41,7 +56,7 @@ from .titles import auto_title, clean_title, first_user_message_just_landed
 _ROOT = Path(__file__).resolve().parents[2]
 
 app = FastAPI(title='MyCoder web')
-# Anthropic 兼容层（M0 mock；M1 换成直接解析我们自己的 SSE）：给 fork 来的新前端用
+# 保留早期演示客户端使用的模拟接口。当前前端直接消费 /chat 的事件流。
 from .anthropic import router as _anthropic_router  # noqa: E402 - 循环导入约束下放在 app 之后
 
 app.include_router(_anthropic_router)
@@ -83,6 +98,20 @@ def _check_init() -> None:
         raise HTTPException(503, 'web session not initialized')
 
 
+async def _json_object(request: Request, *, allow_empty: bool = False) -> dict:
+    """只有旧版的新建、压缩入口允许省略请求体，传入内容时各入口都要求 JSON 对象。"""
+    raw = await request.body()
+    if allow_empty and not raw:
+        return {}
+    try:
+        body = json.loads(raw)
+    except (json.JSONDecodeError, UnicodeDecodeError) as error:
+        raise HTTPException(400, 'invalid JSON body') from error
+    if not isinstance(body, dict):
+        raise HTTPException(400, 'body must be a JSON object')
+    return body
+
+
 def init_web(workspace: Path, fake: bool = False, model: str = 'deepseek-v4-flash',
              sessions_dir: Path | None = None, sid: str = 'web',
              compact_at: int | None = None, max_open_seats: int = 0,
@@ -112,6 +141,8 @@ def init_web(workspace: Path, fake: bool = False, model: str = 'deepseek-v4-flas
     sessions_dir = Path(sessions_dir or '.sessions')
     state.reset(sessions_dir, argparse.Namespace(
         fake=fake, model=model, workspace=workspace, hide_reasoning=False,
+        # 每个席位会替换 workspace，旧日志的缺省归属仍由宿主启动目录决定。
+        default_workspace=Path(workspace).expanduser().resolve(),
         session=sid, sessions=str(sessions_dir), prompt='', resume=False, verbose=False,
         compact_at=compact_at, max_open_seats=max_open_seats,
         readonly_nudge=readonly_nudge, readonly_close=readonly_close,
@@ -121,7 +152,19 @@ def init_web(workspace: Path, fake: bool = False, model: str = 'deepseek-v4-flas
 
 
 @app.get('/')
-def index() -> FileResponse:
+def index() -> Response:
+    """默认打开组件化前端，未构建时保留旧页面作为可用回退。"""
+    if (_UI_DIST / 'index.html').is_file():
+        # dist/index.html 的资源路径是相对 `/ui/` 的，直接返回文件会把它们解析到
+        # `/static/`，因此这里必须重定向到挂载点。没有构建产物时仍保留旧入口，
+        # 方便只运行 Python 的教学环境先查看原页面。
+        return RedirectResponse('/ui/', status_code=307)
+    return legacy()
+
+
+@app.get('/legacy')
+def legacy() -> FileResponse:
+    """保留单文件界面，方便对照两种渲染器对同一份日志的展示。"""
     return FileResponse(_ROOT / 'web' / 'index.html')
 
 
@@ -152,6 +195,13 @@ def sessions() -> list[dict]:
     return scan_sessions()
 
 
+@app.get('/sessions/activity')
+async def active_sessions() -> dict[str, str]:
+    """跨页面观察正在运行的会话。只读常驻席位，不重扫历史，也不切换焦点。"""
+    _check_init()
+    return session_activity()
+
+
 @app.post('/sessions/new')
 async def new_session(request: Request) -> dict:
     """新建会话并切换；可选 `{"workspace": "<目录>"}` 指定这个对话的工作区。
@@ -164,23 +214,18 @@ async def new_session(request: Request) -> dict:
       "workspace is fixed" 拒掉，看起来像功能坏了。
     """
     _check_init()
-    raw = await request.body()
-    workspace = None
-    if raw:
-        try:
-            body = json.loads(raw)
-        except json.JSONDecodeError as error:
-            raise HTTPException(400, 'invalid JSON body') from error
-        if body is not None and not isinstance(body, dict):
-            raise HTTPException(400, 'body must be a JSON object')
-        workspace = (body or {}).get('workspace')
-        if workspace is not None and not isinstance(workspace, str):
-            # 严格校验：`{"workspace": 123}` 若被 `str()` 化会变成"路径 123 不存在"这种
-            # 误导性报错，还可能被非字符串假值（`0`/`[]`）绕过"已固定"的守卫
-            raise HTTPException(400, 'workspace must be a string')
+    body = await _json_object(request, allow_empty=True)
+    workspace = body.get('workspace')
+    if 'workspace' in body and not isinstance(workspace, str):
+        raise HTTPException(400, 'workspace must be a string')
     # 重放 + 历史投影都在里面（大会话 0.5–0.6 s）：挪出循环，别卡住别的会话
-    return await _offload(open_session, _fresh_sid(), allow_missing=True,
-                         workspace=workspace)
+    while True:
+        try:
+            return await _offload(open_session, _fresh_sid(), allow_missing=True,
+                                  workspace=workspace, create_only=True)
+        except SessionIdInUse:
+            # 同一秒两个请求可能在进入线程池前拿到了同一个候选 id。
+            continue
 
 
 def _fresh_sid() -> str:
@@ -197,7 +242,8 @@ def _fresh_sid() -> str:
     index = 1
     while True:
         candidate = base if index == 1 else f'{base}-{index}'
-        if candidate not in state.seats and not (directory / f'{candidate}.jsonl').exists():
+        if (candidate not in state.seats and candidate not in state.retired_sids
+                and not (directory / f'{candidate}.jsonl').exists()):
             return candidate
         index += 1
 
@@ -211,17 +257,23 @@ def switch_session(sid: str) -> dict:
 
 
 @app.post('/sessions/{sid}/delete')
-def delete_session(sid: str) -> dict:
-    """删除会话文件。当前会话不可删（删了状态会混乱）——先切换走再删。"""
+def delete_session(sid: str, switch_if_active: bool = False) -> dict:
+    """默认拒删当前会话。显式允许切换时，先确保删除后仍有可用的焦点席位。"""
     _check_init()
     validate_sid(sid)
-    if sid == state.current_sid:
-        raise HTTPException(400, 'cannot delete the active session — switch away first')
-    path = (state.sessions_dir or Path('.sessions')) / f'{sid}.jsonl'
-    if not path.exists():
-        raise HTTPException(404, f'session {sid!r} not found')
-    path.unlink()
-    return {'deleted': sid}
+    result = delete_session_file(sid, switch_if_active=switch_if_active)
+    if result is None:
+        # 删除最后一个可用会话。新建成功后重新检查原席位，不能误删期间刚开始的回合。
+        while True:
+            try:
+                open_session_seat(_fresh_sid(), allow_missing=True, create_only=True)
+                break
+            except SessionIdInUse:
+                continue
+        result = delete_session_file(sid, switch_if_active=switch_if_active)
+        if result is None:
+            raise HTTPException(409, 'no available session to switch to')
+    return result
 
 
 @app.post('/sessions/{sid}/title')
@@ -232,8 +284,10 @@ async def session_title(sid: str, request: Request) -> dict:
     """
     _check_init()
     validate_sid(sid)
-    body = await request.json()
-    title = clean_title(str(body.get('title') or ''))
+    body = await _json_object(request)
+    if not isinstance(body.get('title'), str):
+        raise HTTPException(400, 'title must be a string')
+    title = clean_title(body['title'])
     if not title:
         raise HTTPException(400, 'title must not be empty')
     append_title(sid, title, source='user')
@@ -252,14 +306,22 @@ def history(sid: str | None = None) -> dict:
     seat = state.seats.get(target_sid)
     if seat is None:
         raise HTTPException(404, f'session {target_sid!r} not open — switch to it first')
-    return {
-        'id': target_sid,
-        'workspace': str(seat.args.workspace),     # 本会话的工作区（顶栏/相对路径显示用）
-        'history': history_payloads(seat.session),
-        'todos': fold_todos(seat.session) or [],
-        'queue': queue_rows(seat.agent),
-        'context': context_payload(seat.session),
-    }
+    return session_snapshot(seat)
+
+
+class _ChatResponse(StreamingResponse):
+    """覆盖从发响应头到最后一帧的整个生命周期，断线时归还会话的流。"""
+
+    def __init__(self, stream: AsyncIterable[str], release: Callable[[], None]) -> None:
+        super().__init__(stream, media_type='text/event-stream')
+        self._release = release
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            # 发送响应头时连接就可能已断。此时生成器还没开始迭代，它的 finally 根本不会执行。
+            self._release()
 
 
 @app.post('/chat')
@@ -268,26 +330,37 @@ async def chat(request: Request) -> StreamingResponse:
 
     body.sid 可选：缺省 = 全局焦点会话（旧前端/测试不带 sid 也能跑）。
     显式带 sid 时定位到对应 seat——两会话各开一条 SSE 流，互不干扰。
+    新版前端传 require_existing=true，只允许向已创建的会话发送消息。
     """
     _check_init()
     assert state.session is not None and state.agent is not None  # 初始化后必有焦点 seat
-    body = await request.json()
-    message = (body.get('message') or '').strip()
-    if not message:
+    body = await _json_object(request)
+    message = body.get('message')
+    if not isinstance(message, str) or not message.strip():
         raise HTTPException(400, 'message must not be empty')
-    sid = body.get('sid') or state.current_sid
-    # 首次给某个会话发消息要打开席位 = 重放整份日志：同样挪出循环
-    seat = state.seats.get(sid) or await _offload(open_session_seat, sid,
-                                                allow_missing=True)
-    # seat 一旦建成就带 agent：`Seat.agent` 只在 `open_session_seat` 的构造窗口里是
-    # None（先登记 seat 好让审批钩子闭包引用它，再 build_agent），路由侧看不到那个窗口
+    message = message.strip()
+    require_existing = body.get('require_existing', False)
+    if not isinstance(require_existing, bool):
+        raise HTTPException(400, 'require_existing must be a boolean')
+    if require_existing and 'sid' not in body:
+        raise HTTPException(400, 'sid is required when require_existing is true')
+    sid = body.get('sid', state.current_sid)
+    validate_sid(sid)
+    request_id = body.get('request_id', '')
+    if not isinstance(request_id, str):
+        raise HTTPException(400, 'request_id must be a string')
+    # 和删除共用按 sid 的锁，连缓存命中也要核实原日志仍在。旧客户端仍可用新 id 首发。
+    # 否则另一标签页刚删掉自选工作区的会话，迟到的请求会在宿主默认工作区重建它。
+    seat = await _offload(open_session_seat, sid, allow_missing=not require_existing)
     assert seat.agent is not None
     session, agent = seat.session, seat.agent
     # 提交身份（对齐 dsh 的 prompt requestId）：前端铸的 uuid，落到 durable
     # 消息 source 上；前端据此把"本地回显"原子换成真身。
-    request_id = (body.get('request_id') or '').strip()
+    request_id = request_id.strip()
 
     queue: asyncio.Queue = asyncio.Queue()
+    # 在订阅和创建任务前认领流，避免两个标签页接管同一席位的审批与取消动作。
+    claim_stream(seat, queue)
     unsubscribe = session.on_event(lambda event: queue.put_nowait(event))
     # 流式帧（issue #51）：不落日志、只推给这条 SSE 流。返回的退订函数要一起收藏，
     # 否则客户端断开后帧订阅还挂在 Session 上（长命宿主会累积）。
@@ -307,14 +380,6 @@ async def chat(request: Request) -> StreamingResponse:
 
     watch = session.on_event(_watch_first_user_message)
 
-    # 本会话的活跃队列必须在拉起 agent **之前**挂到 seat：per-seat approval 钩子
-    # （`sessions.approval_for`）经它把审批请求推给本会话的浏览器。这里必须是**同步赋值**，
-    # 位置就在 `create_task(run_agent())` 之前——`create_task` 只是把任务排进就绪队列，
-    # agent 一跑起来就可能请求审批；若把赋值写在 `sse_stream()` 生成器体内（生成器首次
-    # 迭代才执行），那段窗口里钩子会看到 `seat.queue is None` 而**静默拒绝**：用户没看到
-    # 批准按钮，工具被跳过。（旧实现写全局 _active_queue——两会话并行时会被互相覆盖）
-    seat.queue = queue
-
     async def run_agent() -> None:
         try:
             agent.followup(message, rpc_id=request_id)
@@ -323,6 +388,22 @@ async def chat(request: Request) -> StreamingResponse:
             await queue.put(DONE_MARKER)
 
     task = asyncio.create_task(run_agent())
+
+    def release() -> None:
+        # 正常结束、显式关闭迭代器、ASGI 发送失败都汇到这里。旧响应迟到时不能碰新流。
+        if seat.queue is not queue:
+            return
+        try:
+            # when_idle 用 shield 保护 driver，只取消等待者停不下模型。若它已正常收尾，
+            # 后台任务通知可能已经唤起新回合，不能让上一条响应误杀它。
+            if not task.done() and agent.status == 'running':
+                agent.cancel()
+        finally:
+            task.cancel()
+            unsubscribe()
+            unsubscribe_stream()
+            watch()
+            seat.queue = None
 
     async def sse_stream():
         # 队列已在**创建 run_agent 任务之前**同步挂到 seat（见上面的赋值）：生成器是惰性的
@@ -350,23 +431,9 @@ async def chat(request: Request) -> StreamingResponse:
                     payload['turn'] = cur_turn
                 yield f'data: {json.dumps(payload, ensure_ascii=False)}\n\n'
         finally:
-            # 客户端断开（停止按钮 / 关页面）：取消该会话 agent。
-            # 不能只 cancel run_agent 任务：when_idle 用 asyncio.shield(driver)
-            # 保护 driver 不被外部取消殃及——run_agent 被 cancel 只会让
-            # when_idle 返回，driver（正在跑的回合）会继续执行、永不收敛，
-            # 前端也就永远开不了新回合（消息全堵在 next-turn 排队）。
-            # 必须 agent.cancel() 直达 driver：inbox.clear + driver.cancel()，
-            # CancelledError 沿 await 链传播，run_turn 记 turn/end aborted。
-            if seat.agent.status == 'running':
-                seat.agent.cancel()
-            task.cancel()
-            unsubscribe()
-            unsubscribe_stream()   # 流式帧的订阅也要退（同一生命周期，见上面的挂载处）
-            watch()   # 退订首条消息监听（会话切换后不留悬挂监听）
-            if seat.queue is queue:   # 只有自己挂的才清（并发：别清掉别的流的）
-                seat.queue = None
+            release()
 
-    return StreamingResponse(sse_stream(), media_type='text/event-stream')
+    return _ChatResponse(sse_stream(), release)
 
 
 @app.post('/steer')
@@ -380,11 +447,13 @@ async def steer(request: Request) -> dict:
     """
     _check_init()
     assert state.session is not None and state.agent is not None
-    body = await request.json()
-    message = (body.get('message') or '').strip()
-    if not message:
+    body = await _json_object(request)
+    message = body.get('message')
+    if not isinstance(message, str) or not message.strip():
         raise HTTPException(400, 'message must not be empty')
-    sid = body.get('sid') or state.current_sid
+    message = message.strip()
+    sid = body.get('sid', state.current_sid)
+    validate_sid(sid)
     seat = state.seats.get(sid)
     if seat is None:
         raise HTTPException(404, f'session {sid!r} not open — switch to it first')
@@ -396,7 +465,10 @@ async def steer(request: Request) -> dict:
         # 但 agent 已 idle——插队入队后事件会没人读（流即将关闭）。拒绝，
         # 前端会把输入放回，等回合真正结束后走 /chat。
         raise HTTPException(409, 'agent 已空闲——回合即将结束，请稍后用普通消息')
-    message_id = seat.agent.steer(message, rpc_id=(body.get('request_id') or '').strip())
+    request_id = body.get('request_id', '')
+    if not isinstance(request_id, str):
+        raise HTTPException(400, 'request_id must be a string')
+    message_id = seat.agent.steer(message, rpc_id=request_id.strip())
     # 返回消息 id + 队列投影：前端把消息画在**消息流尾部**（pending 气泡 +
     # 待处理标记，对齐 DSH 的 pending-steering）——未 claim 的消息还没有 seq
     # 位置，所以恒定贴尾、绝不往流中间插锚点；claim 后 user_message 帧带同
@@ -423,18 +495,23 @@ async def queue_update(request: Request) -> dict:
     静默收敛一致——前端据此不弹错、只按最新快照重画。
     """
     _check_init()
-    body = await request.json()
-    item_id = (body.get('item_id') or '').strip()
-    action = body.get('action') or {}
-    kind = action.get('kind') if isinstance(action, dict) else None
-    if not item_id:
+    body = await _json_object(request)
+    item_id = body.get('item_id')
+    if not isinstance(item_id, str) or not item_id.strip():
         raise HTTPException(400, 'item_id must not be empty')
+    item_id = item_id.strip()
+    action = body.get('action')
+    action_object = action if isinstance(action, dict) else {}
+    kind = action_object.get('kind')
     if kind not in ('edit', 'remove', 'steer'):
         raise HTTPException(400, f'unknown queue action: {kind!r}')
-    text = (action.get('text') or '') if kind == 'edit' else ''
+    text = action_object.get('text', '') if kind == 'edit' else ''
+    if kind == 'edit' and not isinstance(text, str):
+        raise HTTPException(400, 'edit text must be a string')
     if kind == 'edit' and not text.strip():
         raise HTTPException(400, 'edit requires non-empty text')
-    sid = body.get('sid') or state.current_sid
+    sid = body.get('sid', state.current_sid)
+    validate_sid(sid)
     seat = state.seats.get(sid)
     if seat is None:
         raise HTTPException(404, f'session {sid!r} not open — switch to it first')
@@ -442,24 +519,6 @@ async def queue_update(request: Request) -> dict:
     code = seat.agent.update_queue(item_id, kind, text)
     return {'ok': code == 'ok', 'code': code, 'sid': sid,
             'queue': queue_rows(seat.agent)}
-
-
-# 手动压缩的**按会话互斥**：两个标签页同时点压缩会各自选段、各自 replace，第二次的
-# `_apply_surface` 可能找不到端点（ValueError→500）或顶替错段。auto-compaction 不受影响
-# （它在 turn 内跑，`status != 'idle'` 那道守卫会拦住手动压缩）。
-_compacting: set[str] = set()
-
-
-def _try_begin_compaction(sid: str) -> bool:
-    """把会话标记为"压缩中"；False = 已有压缩在跑（并发互斥）。"""
-    if sid in _compacting:
-        return False
-    _compacting.add(sid)
-    return True
-
-
-def _end_compaction(sid: str) -> None:
-    _compacting.discard(sid)
 
 
 @app.post('/compact')
@@ -478,15 +537,9 @@ async def compact(request: Request) -> dict:
     args = state.args
     if args is not None and args.fake:
         raise HTTPException(400, 'fake 模式不支持手动压缩（脚本模型不能生成摘要）')
-    # body 可选：空体也允许（压缩焦点会话）
-    raw = await request.body()
-    sid = state.current_sid
-    if raw:
-        try:
-            body = json.loads(raw)
-        except json.JSONDecodeError as error:
-            raise HTTPException(400, 'invalid JSON body') from error
-        sid = (body or {}).get('sid') or state.current_sid
+    body = await _json_object(request, allow_empty=True)
+    sid = body.get('sid', state.current_sid)
+    validate_sid(sid)
     seat = state.seats.get(sid)
     if seat is None:
         raise HTTPException(404, f'session {sid!r} not open — switch to it first')
@@ -496,8 +549,8 @@ async def compact(request: Request) -> dict:
         raise HTTPException(409, 'agent 正在运行——回合结束后再压缩')
     if select_compact_range(seat.session, keep_turns=1) is None:
         return {'compacted': False, 'reason': '没有可压缩的旧回合'}
-    if not _try_begin_compaction(sid):
-        raise HTTPException(409, 'compaction already in progress for this session')
+    if not _try_begin_compaction(sid, seat):
+        raise HTTPException(409, 'session is closed or busy — retry compaction later')
     try:
         ok = await run_compaction(
             seat.session, agent.llm, keep_turns=1,
@@ -518,13 +571,19 @@ async def approval_respond(request: Request) -> dict:
 
     aid 在各 seat 的 approvals 里查（并发：每个会话的审批表独立，按 aid 唯一）。
     """
-    body = await request.json()
+    body = await _json_object(request)
     aid = body.get('id')
-    for seat in state.seats.values():
+    approved = body.get('approved')
+    if not isinstance(aid, str) or not aid.strip():
+        raise HTTPException(400, 'id must be a non-empty string')
+    # 非空字符串 "false" 的真值是 True。人工授权只能接收明确的 JSON 布尔值。
+    if not isinstance(approved, bool):
+        raise HTTPException(400, 'approved must be a boolean')
+    for seat in list(state.seats.values()):
         fut = seat.approvals.get(aid)
         if fut is not None:
             if not fut.done():
-                fut.set_result(bool(body.get('approved')))
+                fut.set_result(approved)
             return {'ok': True, 'sid': seat.sid}
     raise HTTPException(404, f'unknown approval id {aid!r}')
 

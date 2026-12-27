@@ -4,12 +4,11 @@
   align-items: center;
   box-sizing: border-box;
   height: 40px;
-  padding: 9px 6px 9px 10px;
+  padding-right: 6px;
   border-radius: 12px;
   font-size: 14px;
   line-height: 22px;
   color: var(--dsw-alias-label-primary);
-  cursor: pointer;
 
   &.active {
     background-color: var(--dsw-specific-sidebar-nav-item-active-accent);
@@ -21,12 +20,32 @@
       background-color: var(--dsw-specific-sidebar-nav-item-hover);
     }
 
-    &:hover,
-    &.active {
-      .action {
-        display: flex;
-      }
+    /* 操作按钮始终占位，悬停时标题和运行状态不会左右跳动。 */
+    &:not(:hover, :focus-within, .active) .action {
+      visibility: hidden;
     }
+  }
+}
+
+.select {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  min-width: 0;
+  flex: 1;
+  padding: 0 0 0 10px;
+  border: 0;
+  border-radius: inherit;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  cursor: pointer;
+
+  &:focus-visible {
+    outline: 2px solid var(--dsw-alias-brand-primary);
+    outline-offset: -2px;
   }
 }
 
@@ -39,8 +58,19 @@
   line-height: 18px;
 }
 
+.activity {
+  display: flex;
+  align-items: center;
+  flex-shrink: 0;
+  gap: 5px;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
 .action {
-  display: none;
+  display: flex;
   flex-shrink: 0;
   margin-left: 4px;
 }
@@ -59,18 +89,15 @@
   outline: none;
 }
 
-@media (hover: none) {
-  .action {
-    display: flex;
-  }
-}
-
 @media not all and (min-width: 768px) {
   .item {
     height: 44px;
-    padding: 11px 6px 11px 12px;
     border-radius: 16px;
     font-size: 16px;
+  }
+
+  .select {
+    padding-left: 12px;
   }
 
   .title {

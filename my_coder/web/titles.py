@@ -18,6 +18,7 @@ import asyncio
 from ..capability.llm import LlmRequest
 from ..state.session import Session
 from ..values.messages import TextBlock, create_user_message
+from .sessions import append_auto_title_if_current
 from .state import Seat, state
 
 TITLE_MAX_CHARS = 40
@@ -123,6 +124,6 @@ async def auto_title(seat: Seat, first_text: str) -> None:
             # 逐字复读原文 = 起名失败：不落 auto 事件，列表继续显示 fallback
             print('[title] auto-title rejected: verbatim copy of user message', flush=True)
             return
-        seat.session.append('session/title', {'title': title, 'source': 'auto'})
+        append_auto_title_if_current(seat, title)
     except Exception as error:  # noqa: BLE001 - 起名失败不影响主流程
         print(f'[title] auto-title skipped: {type(error).__name__}: {error}', flush=True)

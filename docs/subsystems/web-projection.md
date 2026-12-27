@@ -1,105 +1,64 @@
-# Web 前端投影模型重构（设计注记）
+# Web 前端投影模型
 
-> 目标：前端只保留**一份从日志重建的投影状态**，实时 SSE 与 /history 全量
-> 加载都收敛到它；DOM 不再当状态。todo dock / context 面板保持独立订阅
-> （不是对话消息），不进入本投影。
+> 视觉层复用 `deepseek-ai/chat-demo`，状态与协议由 MyCoder 提供。浏览器只维护
+> 服务端日志的投影，不把 DOM 或浏览器数据库当成第二份会话事实。
 
-## 1. 投影节点类型
+## 1. 分层
 
-前端持有的投影 = 有序节点数组 `nodes`。每类节点是**不可变的快照数据**
-（渲染器只读它画 DOM），实时事件通过"新建节点 / 追加内容"推进数组，
-不改已渲染节点的历史——这样刷新重开会话 = 从 /history 重建同一数组。
+- `web/ui/src/services/api/mycoder.ts` 负责调用会话、历史、队列、审批、压缩和插队接口。
+- `web/ui/src/services/api/ours.ts` 负责把 `/chat` 的 SSE 校验并解析成带判别字段的帧。
+- `web/ui/src/services/chat/projection.ts` 负责把历史快照和实时帧转换成统一的消息、工具、checkpoint 结构。
+- `web/ui/src/services/chat/store.ts` 负责会话缓存、当前会话、流式任务和面板状态。
+- `web/ui/src/components/` 只读取投影渲染 DOM。工具、审批、todo、队列和上下文面板是独立的即时状态。
 
-```
-nodes: [
-  { kind:'user',       turn, text }                     // 真人发言（首问或插队）
-  { kind:'checkpoint', body, chars }                    // 压缩摘要卡
-  { kind:'assistant',  turn, step, text, tools }        // 一个助手应答 + 工具活动
-  { kind:'tool-item',  callId, name, args, state, error, result }
-]
-```
+## 2. 历史投影
 
-说明：
-- `assistant` 节点是一个"可生长"的活动节点：实时时 chunk 追加它的 text、
-  tool_call/tool_result 追加/更新它的 tools 子项；历史时一次性填满。
-- `tool-item` 是 assistant 的**子项**（放 assistant.tools 数组里），渲染成
-  工具活动块里的一张卡。
-- `turn` 归属在 user/assistant 节点上都有——回合分隔线由"出现新 turn 的
-  user"推导，不再前端自数 turnNo。
-- 为什么 checkpoint 是独立节点：它是 replace 顶替旧回合产生的 user/message，
-  不是真人发言，独立成卡、不进回合计数（沿用现语义）。
+打开或切换会话时，前端直接使用 `POST /sessions/{sid}/switch` 返回的历史快照。
+手动压缩后用 `GET /history?sid=…` 刷新该会话，避免改动其他标签页的焦点。两条路径按日志顺序恢复消息。
 
-## 2. 事件 → 投影的映射（实时增量）
+- `user` 行变成用户消息，优先使用服务端的 `rpc_id`，避免本地回显重复。
+- `assistant` 行恢复正文、思考块和工具调用。
+- `tool_result` 行按 `call_id` 挂回对应工具卡片。
+- `checkpoint` 行变成压缩摘要卡，不参与普通回合消息的猜测。
 
-SSE 帧（后端已带 turn/step 标记后）落到投影：
+历史投影结束后，队列、todo 和上下文占用从同一个快照恢复。浏览器刷新不会依赖上一次的
+内存状态，重新读取快照即可得到相同结果。
 
-| SSE 帧 | 投影操作 |
-|---|---|
-| `turn_start`(新增) | 记住当前 turn（供后续节点归属）——画分隔线依据 |
-| `chunk` {turn,step,text} | 找/建当前 (turn,step) 的 assistant 节点 → text += |
-| `reasoning` {turn,step,text} | 同上节点 → reasoning +=（渲染成可折叠思考块） |
-| `tool_call` {turn,step,call_id,...} | 同上节点 → tools 追加 tool-item(running) |
-| `tool_result` {call_id,...} | 在**当前 assistant 的 tools** 里按 call_id 配对更新 |
-| `turn_end` | 关闭当前 assistant（流式收尾） |
-| `todo_update` | 独立订阅（不进投影） |
-| `queue_update` | 独立订阅（不进投影）——待处理消息按 placement 分区渲染：`queued` 进输入框上方的队列区，`steering` 进消息流尾部的 pending 气泡 |
-| `approval_request` | 独立 UI（不进投影） |
+## 3. 实时投影
 
-关键：chunk/reasoning/tool_call 都带 **turn+step** 后，投影能精确找到
-"属于哪次模型应答"，不再需要 `cur` 指针猜。这是后端改动（D2-A）。
+`/chat` 以 SSE 输出结构化帧。`projectFrames` 按帧类型更新同一份消息结构：
 
-## 3. 历史（全量）→ 投影
+| 帧 | 投影动作 |
+| --- | --- |
+| `user_message` | 服务端认领消息后消除本地回显，并把插队消息放到正确位置 |
+| `request_start` | 新建一个流式 assistant 消息 |
+| `checkpoint` | 根据日志里的 `user/message` 替换操作插入压缩卡片，并标出遮蔽范围 |
+| `reasoning` / `chunk` | 追加思考或正文增量 |
+| `tool_call` / `tool_result` | 按 `call_id` 创建和闭合工具卡片 |
+| `approval_request` | 更新审批面板，不写入普通消息列表 |
+| `queue_update` | 更新队列面板，按 placement 由组件决定位置 |
+| `todo_update` | 更新 todo dock |
+| `turn_end` | 关闭流式消息，刷新上下文占用并清理审批 |
+| `session_title` | 更新当前会话标题 |
 
-`/history` 的消息数组与 SSE 事件**同构**地喂进同一构建器：
+实时帧和历史行使用相同的 `Message`、`AgentTool` 和 checkpoint 结构。流式过程中只复制
+受影响的消息，动画帧结束后仍可从完整投影重绘。
 
-- 遇 `role:'user'`（带 turn）→ 若 turn 与上一条 user 不同，先推一个隐含的
-  回合边界（画分隔线），再推 user 节点
-- 遇 `role:'assistant'` → 推 assistant 节点（text + 已有 tool_calls 全量）
-- 遇 `role:'tool_result'` → 因为历史里它紧跟所属 assistant 出现，把它配对到
-  **最近一个 assistant 节点**的 tools（消息顺序即因果顺序，可靠）
-- 遇 `role:'checkpoint'` → 推 checkpoint 节点
+## 4. 本地回显与切会话
 
-与实时共用 `assistant.tools` 的同一配对逻辑：call_id 命中即更新，未命中
-（历史旧数据缺 call_id）退回"最早的 running 卡"。
+发送消息时先用本地生成的 `requestId` 画回显，再把同一个身份随请求提交。服务端回传
+`user_message.rpc_id` 后，投影只保留 durable 消息。每个流持有自己的 `sid` 和
+`AbortController`，切换会话不会把后续帧写到别的会话。
 
-## 4. 渲染：投影 → DOM（单一入口）
+当前标签页只把活动会话 id 放进 `sessionStorage`，用于恢复界面焦点。会话正文、工具结果、
+审批和队列都不放进浏览器存储。
 
-`renderProjection()` 把整个 nodes 数组画进 messagesEl。分层：
+新版 `/ui/` 通过 `GET /sessions/activity` 读取服务端的 live seat 投影，在侧栏显示其他标签页的
+运行、审批和压缩状态。标签页之间只用 `BroadcastChannel` 广播开始和结束信号，不传输会话正文、
+审批凭据或工具结果。观察者标签页不会接管另一标签页的 SSE，结束后只按当前焦点谨慎刷新历史。
 
-- **全量重渲**（刷新/切会话）：清空 → 画全部 → 无动画直接铺满
-- **增量追加**（实时）：投影数组在尾部增长/最后节点内容更新——只更新受影响的
-  DOM 尾部（新增节点 append；最后一个 assistant 的文本增量走 partialRender）
+## 5. 入口与兼容页面
 
-partialRender（段落固化）**降级为纯渲染优化**：它的 `_raw/_seg` 状态只活在
-DOM 节点上、只服务"最后一个 assistant 的文本块如何平滑更新"，不再是会话
-事实的一部分。任何时刻调用 renderProjection() 全量重画都能得到一致结果。
-
-## 5. 删除的隐式状态
-
-| 旧状态 | 去处 |
-|---|---|
-| `cur`（当前助手 DOM + 其 _raw/_toolById/_thinking...） | 删除；assistant 节点在投影里 |
-| `turnNo` 前端自数 | 删除；turn 来自事件/载荷 |
-| `streaming` 开关 | 仅控制"工具活动块自动展开"，保留为视图偏好 |
-
-## 6. 后端配合
-
-1. SSE 帧补结构标记：`chunk/reasoning/tool_call` 带 `turn`/`step`
-   （`event.data` 里已有 turn/step——`web/payload.py` 的 event_to_payload 现在没透传）
-2. 新增 `turn_start` 帧（现在前端看不到 turn/start，靠 addUserMessage 猜新回合）
-   ——或改为 user 消息帧：更干净的是在 SSE 里把"真人 user 消息"也发一帧
-   `user_message {turn, text}`，替代前端本地 addUserMessage 渲染 + turnNo 自数。
-3. /history 载荷已带 user.turn（上个修复）；assistant 消息也可带 turn 便于配对。
-
-## 7. 范围外（保持现状）
-
-- todo dock / context 圆环：独立订阅，不进投影
-- 待处理消息：独立订阅，不进投影，**按 placement 分区且恒定贴尾**。
-  **未 claim 的消息没有 seq 位置**，往流中间插只能靠 `(turn,step)` 锚点猜顺序
-  （位置 bug 的根源）。分区：`queued`（next-turn）→ 输入框上方队列区；
-  `steering`（next-step）→ **消息流尾部**的 pending 气泡。claim 落
-  `user/message` 后 durable 节点落到真实 seq 位置，尾部那条消失。
-  本地提交回显（`pendingSubmissions`）靠提交身份 `rpc_id` 与 durable 内容在
-  同一次渲染里交接。勘误与 DSH 源码对照见 `agent.md` §5（DSH 的 steering
-  也画在流尾，只有 queued 进 QueueDock）
-- approval 卡片：即时 UI，不进投影（不落日志，刷新即消失——现状）
+构建后的 `web/ui/dist/` 由 FastAPI 在 `/ui/` 托管，运行时不需要 Node。根路径 `/` 在有构建
+产物时重定向到 `/ui/`。旧的单文件页面保留在 `/legacy`，方便对照同一份服务端日志。
+如果浏览器还保存着早期 `chat-demo` 的本地记录，可在新界面的设置中导出。

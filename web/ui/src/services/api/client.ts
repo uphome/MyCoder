@@ -1,13 +1,8 @@
 import { translate, type TranslationMessage } from '../../i18n/index.js'
-// MyCoder（方案 2）：聊天流改为**直接解析我们自己的 `/chat` SSE**（见 ours.ts）。
-// 上游的 Anthropic 客户端只保留给附件/语音等尚未接的接口。
-import { oursVerifyKey, streamOurChat } from './ours.js'
 import type {
   ApiErrorBody,
-  CreateMessageRequest,
   FileObject,
   FilePurpose,
-  MessageStreamEvent,
 } from './types.js'
 
 /** 构建期 API 地址，默认 https://api.deepseek.com；本地开发支持开发服务器代理 */
@@ -92,7 +87,7 @@ const anthropicHeaders = (apiKey: string, beta: boolean): Record<string, string>
 
 /** key 校验：走我们自己的 `/models`（M1 不校验真伪，形状对就放行）。 */
 export const verifyApiKey = async (apiKey: string, signal?: AbortSignal): Promise<void> =>
-  oursVerifyKey(apiKey, signal)
+  request('/models', { headers: { Authorization: `Bearer ${apiKey}` }, signal }).then(() => {})
 
 /**
  * POST /anthropic/v1/files 上传附件（不设过期时间，会话里的历史附件一直可用）。
@@ -124,23 +119,4 @@ export const deleteFile = async (apiKey: string, fileId: string): Promise<void> 
     method: 'DELETE',
     headers: anthropicHeaders(apiKey, true),
   })
-}
-
-/**
- * POST /anthropic/v1/messages（stream: true），逐个产出流式事件，收到 message_stop 时结束。
- * ping、保活注释与无法解析的内容不产出；中止请求时抛出 signal 的 AbortError。
- */
-/**
- * 聊天流：**我们自己的协议**（方案 2，见 tasks 里的设计记录）。
- *
- * `body` 是上游按 Anthropic 形状拼的请求体；我们只从中取"最后一条用户文本"——
- * 会话 id、历史、压缩、工具、审批全在后端（`my_coder/`），前端不做状态。
- */
-export async function* streamMessage(
-  apiKey: string,
-  body: CreateMessageRequest,
-  signal: AbortSignal
-): AsyncGenerator<MessageStreamEvent> {
-  void apiKey // M1 不需要 key：鉴权属于宿主（同源服务），不是这条流的职责
-  yield* streamOurChat(body, signal)
 }

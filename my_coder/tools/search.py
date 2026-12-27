@@ -87,6 +87,14 @@ def register(registry, workspace: Path) -> None:
             return denied
         if not target.is_dir():
             return ToolOutcome(content=f'not a directory: {target}', is_error=True)
+        # 模式只负责匹配，搜索根只能通过经过校验的 path 指定。这样返回的路径能直接
+        # 交给 read_file，显式写出隐藏目录的前缀也不会绕开下面的过滤。
+        glob_path = Path(pattern)
+        if glob_path.anchor or '..' in glob_path.parts:
+            return ToolOutcome(content='glob pattern must be relative to path', is_error=True)
+        # 旧版 pathlib 的末尾 ** 只产出目录。统一补上文件通配符，保留原有目录前缀。
+        if glob_path.name == '**':
+            pattern = (glob_path.parent / '**/*').as_posix()
         try:
             paths = sorted(
                 p.relative_to(target).as_posix()
@@ -94,6 +102,7 @@ def register(registry, workspace: Path) -> None:
                 if p.is_file()
                 and not any(part.startswith('.') or part == '__pycache__'
                             for part in p.relative_to(target).parts)
+                and p.resolve().is_relative_to(workspace)
             )
         except (re.error, ValueError) as exc:
             # 坏 glob 模式（如未闭合的 [）同样降级为结果

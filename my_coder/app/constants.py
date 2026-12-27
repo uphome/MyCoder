@@ -81,15 +81,18 @@ CONVERGENCE_CLOSING = (
     '③ 建议的下一步（需要我确认什么）。'
 )
 
-DEMO_SCRIPT: list[dict] = [
-    {
-        'reasoning': '用户让我总结 README，先读取文件内容再回答。',
-        'tool_calls': [{'id': 'call-1', 'name': 'read_file', 'arguments': '{"file_path": "README.md"}'}],
-        'finish_reason': 'tool_calls',
-    },
-    {
-        'reasoning': 'README 已经读完，核心是四层架构，现在整理成简短总结。',
-        'text': 'README 讲的是这个项目的四层架构。任务完成。',
-        'finish_reason': 'stop',
-    },
-]
+
+def demo_script(turn: int) -> list[dict]:
+    """每回合一份离线脚本。工具身份取日志回合号，重开会话后也不会和旧卡片配错。"""
+    return [
+        {
+            'reasoning': '离线演示会先读取工作区的 README.md，再展示固定示例回答。',
+            'tool_calls': [{'id': f'call-{turn}', 'name': 'read_file', 'arguments': '{"file_path": "README.md"}'}],
+            'finish_reason': 'tool_calls',
+        },
+        {
+            'reasoning': '读取步骤已结束，下面展示演示脚本的示例回答。',
+            'text': 'MyCoder 采用六层架构，模型的记忆和界面上的对话都从会话日志重建。任务完成。',
+            'finish_reason': 'stop',
+        },
+    ]

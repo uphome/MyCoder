@@ -71,7 +71,26 @@ export type ReplyBlock = ThinkingPart | TextPart | ServerToolBlock
  */
 export type ReplyStatus = 'pending' | 'streaming' | 'done' | 'stopped' | 'error'
 
+/** 工具结果与调用按 call_id 配对。工具输出始终按纯文本渲染。 */
+export type AgentToolResult = {
+  call_id: string
+  content: string
+  is_error: boolean
+  truncated: boolean
+  chars: number
+  lines: number
+}
+
+export type AgentTool = {
+  call_id: string
+  name: string
+  arguments: string
+  result?: AgentToolResult
+}
+
 export type AssistantMessage = MessageBranch & {
+  tools?: AgentTool[]
+  checkpoint?: { text: string; hidden?: [number, number] }
   id: string
   role: 'assistant'
   createdAt: number

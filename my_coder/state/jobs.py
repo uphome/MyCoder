@@ -48,9 +48,10 @@ class Job:
     cursor: int = 0
     detail: str = ''
     task: asyncio.Task | None = None
-    # `adopt` 场景下真正在跑的是这个底层 Task（`task` 只是 `_drive` 的包装）——
-    # 取消时必须一并取消它，否则 job_kill 只是改了状态，前台工具还在后台跑。
+    # 接管前台任务时，取消目标是底层工具，包装任务仍要等待它完成收尾。
     adopted: asyncio.Task | None = None
+    # create_task 后协程可能还没进过 try/finally。此时直接取消会跳过记账和通知。
+    driver_started: bool = False
 
     def elapsed(self) -> float:
         return max(0.0, time.monotonic() - self.started_at)
@@ -76,18 +77,21 @@ class JobRegistry:
         """接管一个**已经在跑**的 Task（前台超时转后台用，任务本身绝不被取消）。"""
         job = self._new(session_id=session_id, tool=tool, label=label)
         job.adopted = task
-        job.task = asyncio.create_task(self._drive(job, None, on_settle, adopted=task))
+        job.task = asyncio.create_task(self._drive(job, None, on_settle))
         return job
 
     def cancel(self, job_id: str) -> bool:
         job = self._jobs.get(job_id)
-        if job is None or job.status not in (RUNNING, STOPPING):
+        if job is None or job.status != RUNNING:
             return False
-        job.status = STOPPING
-        if job.task is not None:
+        if job.adopted is not None:
+            # 工具已经结束、包装协程还没取结果时，不能把完成的工作误报成已取消。
+            if not job.adopted.cancel():
+                return False
+        elif job.driver_started and job.task is not None:
             job.task.cancel()
-        if job.adopted is not None and not job.adopted.done():
-            job.adopted.cancel()      # 底层真活儿也要停（见 Job.adopted 的注释）
+        # 显式后台任务若还没开始，由 _drive 读取此标记，跳过执行并照常记账。
+        job.status = STOPPING
         return True
 
     # ---------- 查询 ----------
@@ -109,10 +113,9 @@ class JobRegistry:
         if job is None:
             return None, ''
         if wait and job.status in (RUNNING, STOPPING) and job.task is not None:
-            try:
-                await asyncio.wait_for(asyncio.shield(job.task), max(0.0, timeout_ms / 1000))
-            except (TimeoutError, asyncio.CancelledError):
-                pass          # 有界等待：到点就返回"还没完"，不是错误
+            # 只等完成信号，结果从 job 取。工具被取消不会取消读者，读者的取消仍能
+            # 传回当前回合。等待超时或读者离开都不会取消后台工具。
+            await asyncio.wait({job.task}, timeout=max(0.0, timeout_ms / 1000))
         delta = job.output[job.cursor:]
         job.cursor = len(job.output)
         return job, delta
@@ -126,21 +129,22 @@ class JobRegistry:
         return job
 
     async def _drive(self, job: Job, work: Callable[[], Awaitable[object]] | None,
-                     on_settle: OnSettle | None, *,
-                     adopted: asyncio.Task | None = None) -> None:
+                     on_settle: OnSettle | None) -> None:
+        job.driver_started = True
         try:
-            if adopted is not None:
-                outcome = await adopted
-                job.output = getattr(outcome, 'content', None) or str(outcome)
-                is_error = bool(getattr(outcome, 'is_error', False))
-                job.status = FAILED if is_error else COMPLETED
-                job.detail = 'tool reported an error' if is_error else 'completed'
+            if job.adopted is not None:
+                outcome = await job.adopted
             else:
+                if job.status == STOPPING:
+                    raise asyncio.CancelledError
                 assert work is not None
                 outcome = await work()
-                job.output = getattr(outcome, 'content', None) or str(outcome)
-                job.status = COMPLETED
-                job.detail = 'completed'
+            # 两种启动方式只有取结果的路径不同。空字符串是有效正文，不能回退成对象表示。
+            content = getattr(outcome, 'content', None)
+            job.output = content if isinstance(content, str) else str(outcome)
+            is_error = bool(getattr(outcome, 'is_error', False))
+            job.status = FAILED if is_error else COMPLETED
+            job.detail = 'tool reported an error' if is_error else 'completed'
         except asyncio.CancelledError:
             job.status = KILLED
             job.detail = 'cancelled'

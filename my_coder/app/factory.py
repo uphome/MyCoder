@@ -23,9 +23,9 @@ from .constants import (
     CONVERGENCE_CLOSING,
     CONVERGENCE_NUDGE,
     DEFAULT_COMPACT_TOKENS,
-    DEMO_SCRIPT,
     READONLY_CLOSE_AT,
     READONLY_NUDGE_AT,
+    demo_script,
 )
 from .instructions import InstructionLoader
 from .recall import session_index_text
@@ -214,7 +214,9 @@ def build_agent(session: Session, args, ui_state: dict, hooks=None,
     # 表达式与 `cli.py` 写日志时一致（同一个目录，否则召回去扫别处）；state 层不认识
     # 磁盘布局，所以路径只在这里注入，不往低层漏。
     _sessions_dir = Path(getattr(args, 'sessions', '.sessions') or '.sessions')
-    _default_workspace = str(Path(args.workspace).expanduser().resolve())
+    # Web 每个席位可选不同目录。没有记录目录的旧日志只属于宿主默认工作区，
+    # 不能随正在查询它的席位一起换根。CLI 只有一份工作区参数。
+    _default_workspace = str(Path(getattr(args, 'default_workspace', None) or args.workspace).expanduser().resolve())
     prompt.section('skill:catalog', 95, lambda ctx: format_catalog(_skills.skills()))
     prompt.section('tool:todo', 110, 'Use todo_write to plan multi-step work before you start.')
     prompt.section('tool:bash', 105, 'Use bash to run things: verify changes (tests, git status) and inspect runtime state. Output is capped: redirect large outputs to a file and read it with read_file. In this repo run tests with "conda run -n agent-demo python -m pytest -q".')
@@ -229,7 +231,15 @@ def build_agent(session: Session, args, ui_state: dict, hooks=None,
 
     llm: object  # FakeLlm / OpenAiCompatibleLlm 鸭子类型共用 stream()，Agent 不校验具体类
     if args.fake:
-        llm = FakeLlm(script=DEMO_SCRIPT, provider='fake', model='fake-model')
+        demo = FakeLlm(script=[])
+
+        def start_demo_turn(event) -> None:
+            # 在回合边界换脚本。上一轮中途取消时，残留的回答也不能抢先出现在下一轮。
+            if event.type == 'turn/start':
+                demo.set_script(demo_script(event.data['turn']))
+
+        session.on_event(start_demo_turn)
+        llm = demo
         options = {'provider': 'fake', 'model': 'fake-model'}
     else:
         api_key = os.environ.get('DEEPSEEK_API_KEY')

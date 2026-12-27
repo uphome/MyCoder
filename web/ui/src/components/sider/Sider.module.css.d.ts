@@ -4,11 +4,14 @@ declare const styles: {
   readonly "appName": string;
   readonly "newChat": string;
   readonly "newChatIcon": string;
+  readonly "activityDot": string;
+  readonly "menuIcon": string;
   readonly "listWrap": string;
   readonly "list": string;
   readonly "section": string;
   readonly "sectionHeader": string;
   readonly "bottom": string;
+  readonly "deleteDescription": string;
   readonly "settings": string;
   readonly "settingsIcon": string;
   readonly "settingsLabel": string;

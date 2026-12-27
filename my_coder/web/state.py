@@ -33,7 +33,7 @@ class Seat:
     args: argparse.Namespace
     agent: Agent | None = None
     # 该会话当前活跃的 SSE 队列（approval 请求经它推给本会话的浏览器）。
-    # 每会话同时最多一条活跃对话流（前端单标签页串行使用）；None = 空闲。
+    # 同一会话最多一条活跃流。一个页面可同时持有多个会话的流。
     queue: asyncio.Queue | None = None
     # 该会话自己的审批等待表（aid → Future）；拒绝/批准经 /approval/respond 唤醒。
     approvals: dict[str, asyncio.Future] = field(default_factory=dict)
@@ -66,6 +66,8 @@ class WebState:
     args: argparse.Namespace | None = None
     sessions_dir: Path | None = None
     seats: dict[str, Seat] = field(default_factory=dict)
+    # 自动编号只用到秒。同秒内删除的编号不能立刻发给另一个工作区的会话。
+    retired_sids: set[str] = field(default_factory=set)
     # 焦点：仅"前端正在看哪个会话"的便捷别名（不是状态源——状态源永远是各 seat）
     session: Session | None = None
     agent: Agent | None = None
@@ -82,6 +84,7 @@ class WebState:
         把上个会话的内存日志带进新初始化。
         """
         self.seats.clear()
+        self.retired_sids.clear()
         self.session = None
         self.agent = None
         self.current_sid = ''

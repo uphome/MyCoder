@@ -235,6 +235,13 @@
   }
 }
 
+.remote {
+  padding: 12px 16px 0;
+  color: var(--dsw-alias-label-secondary);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
 .functionRow {
   display: flex;
   align-items: center;
@@ -251,49 +258,85 @@
   min-width: 0;
 }
 
-.collapsedToggles .toggleLabel {
-  display: none;
-}
-
-.toggle {
+.workspace,
+.mode {
   display: inline-flex;
-  flex-shrink: 0;
+  flex-shrink: 1;
+  min-width: 0;
   align-items: center;
-  justify-content: center;
-  gap: 4px;
-  height: 34px;
-  padding: 0 12px;
-  border-radius: 18px;
+  gap: 6px;
+  padding: 0 10px;
   border: 1px solid var(--dsw-alias-border-l2);
-  background-color: transparent;
+  border-radius: 18px;
+  height: 34px;
+  background: transparent;
   color: var(--dsw-alias-label-primary);
   font: inherit;
   font-size: 13px;
-  line-height: 20px;
-  font-weight: 500;
-  white-space: nowrap;
   cursor: pointer;
-  user-select: none;
-  transition-property: border, background;
-  transition-duration: 0.2s;
+  white-space: nowrap;
+}
 
-  &:hover:not(:disabled) {
-    background-color: var(--dsw-alias-interactive-bg-hover);
+.workspace {
+  max-width: 60%;
+}
+
+.workspace svg {
+  flex-shrink: 0;
+}
+
+.workspace span, .mode {
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+
+.mode {
+  display: block;
+  border-color: transparent;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.mode:hover, .workspace:hover {
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+.pathInput {
+  box-sizing: border-box;
+  height: 42px;
+  width: 100%;
+  padding: 0 12px;
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: 12px;
+  background: var(--dsw-specific-input-major);
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+}
+
+.pathInput:focus {
+  outline: 1px solid var(--dsw-alias-brand-primary);
+}
+
+.hint {
+  font-size: 13px;
+  margin-bottom: 0;
+  color: var(--dsw-alias-label-secondary);
+}
+
+.hint, .path {
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+  .functionRow, .toggles {
+    gap: 4px;
   }
-
-  &:disabled {
-    opacity: 0.4;
-    cursor: not-allowed;
+  .mode {
+    padding: 0 4px;
+    font-size: 12px;
   }
-
-  &.selected {
-    background-color: var(--dsw-alias-button-ghost-active-fill);
-    color: var(--dsw-alias-brand-text);
-    border-color: var(--dsw-alias-button-ghost-active-border);
-
-    &:hover {
-      background-color: var(--dsw-alias-button-ghost-active-hover);
-    }
+  .workspace {
+    padding: 0 8px;
+    gap: 4px;
   }
 }
 

@@ -1,7 +1,8 @@
 import clsx from 'clsx'
 import { useIsMobile } from '../../app/viewport.js'
 import { useTranslate } from '../../i18n/index.js'
-import type { Session } from '../../services/chat/types.js'
+import type { HostedSession } from '../../services/api/mycoder.js'
+import { PendingQueue, TaskList } from '../messages/AgentActivity.js'
 import { ChatInput } from '../chatInput/ChatInput.js'
 import { MessageList } from '../messages/MessageList.js'
 import { MobileHeader } from './MobileHeader.js'
@@ -13,7 +14,7 @@ export const SessionView = ({
   streaming,
   siderCollapsed,
 }: {
-  session: Session
+  session: HostedSession
   streaming: boolean
   siderCollapsed: boolean
 }) => {
@@ -36,7 +37,9 @@ export const SessionView = ({
         streaming={streaming}
         footer={
           <div className={styles.inputContainer}>
-            <ChatInput sessionId={session.id} />
+            <TaskList todos={session.todos} />
+            <PendingQueue session={session} placement="queued" />
+            <ChatInput key={session.id} sessionId={session.id} />
             <div className={styles.caveat}>{t('contentCaveat')}</div>
           </div>
         }

@@ -79,6 +79,55 @@
   margin-right: 6px;
 }
 
+.activityDot {
+  display: inline-block;
+  box-sizing: border-box;
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--dsw-alias-brand-text);
+
+  &[data-activity='running'],
+  &[data-activity='compacting'] {
+    border: 2px solid var(--dsw-alias-brand-text);
+    border-right-color: transparent;
+    background: none;
+
+    @media (prefers-reduced-motion: no-preference) {
+      animation: activitySpin 1s linear infinite;
+    }
+  }
+
+  &[data-activity='approval'] {
+    background: var(--dsw-static-amber-600);
+  }
+
+  &[data-activity='error'] {
+    background: var(--dsw-alias-state-error-primary);
+  }
+
+  &[data-activity='done'] {
+    background: var(--dsw-static-green-500);
+  }
+}
+
+@keyframes activitySpin {
+  to { transform: rotate(360deg); }
+}
+
+.menuIcon {
+  position: relative;
+  display: flex;
+
+  .activityDot {
+    position: absolute;
+    top: -4px;
+    right: -5px;
+    box-shadow: 0 0 0 2px var(--dsw-alias-bg-layer-3);
+  }
+}
+
 .listWrap {
   position: relative;
   flex: 1;
@@ -121,6 +170,10 @@
   display: flex;
   flex-shrink: 0;
   height: 64px;
+}
+
+.deleteDescription {
+  overflow-wrap: anywhere;
 }
 
 .settings {

@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import os
 import threading
 import time
 import uuid
@@ -31,6 +32,7 @@ from ..app.factory import build_agent
 from ..app.recall import CHECKPOINT_MARK
 from ..app.workspace import normalize_recorded_workspace, resolve_workspace
 from ..capability.hooks import Hooks
+from ..state.jobs import RUNNING, STOPPING
 from ..state.recovery import repair_dangling_tool_calls
 from ..state.session import Session
 from ..tools.todo import fold_todos
@@ -50,11 +52,28 @@ MAX_OPEN_SEATS = 3
 # 按 sid 分锁而不是一把全局锁：不同会话的打开仍然并行（那正是把创建挪出循环的目的）。
 _open_locks: dict[str, threading.Lock] = {}
 _open_locks_guard = threading.Lock()
+# 重放仍按 sid 并行。席位登记、认领 SSE、切焦点和删除只在修改共享表时互斥，
+# 避免一个线程判断席位空闲后，另一个线程恰好在它上面挂了新流。
+_registry_guard = threading.Lock()
+_compacting: set[str] = set()
+
+
+class SessionIdInUse(Exception):
+    """新建专用：别的请求抢先占用了候选 id，调用方应换号重试。"""
 
 
 def _lock_for(sid: str) -> threading.Lock:
+    # Windows 的 web 和 WEB 会指向同一个文件，创建前就必须使用同一把锁。
     with _open_locks_guard:
-        return _open_locks.setdefault(sid, threading.Lock())
+        return _open_locks.setdefault(os.path.normcase(sid), threading.Lock())
+
+
+def _session_path(sid: str) -> Path:
+    """在按 id 加锁后校验磁盘上的实际拼写，防止同一日志产生两个不同的写入者。"""
+    path = (state.sessions_dir or Path('.sessions')) / f'{sid}.jsonl'
+    if os.name == 'nt' and path.exists() and path.resolve().name != path.name:
+        raise HTTPException(409, 'session id must match the spelling in the session list')
+    return path
 
 # Web approval：敏感工具（bash/write/edit）执行前推送请求给浏览器，等待人工批准/拒绝。
 # 用户不点则 fail-safe 拒绝（防模型永久卡住）。
@@ -65,6 +84,15 @@ APPROVAL_TIMEOUT_S = 300
 # 调用方会以为换成功了，实际工具还在旧根上，属于最坏的一类不一致）
 WORKSPACE_FIXED_MESSAGE = ('workspace is fixed when the session is created — '
                            'start a new conversation to use another one')
+
+
+def _has_workspace_selection(value: str | Path | None) -> bool:
+    """判断调用方是否真的给了工作区选择。
+
+    Web 前端清空选择框时会传全空白字符串。工作区判据必须落在去掉空白后的值上，
+    否则打开已有会话时会把“没有重新选择”误报成试图换根目录。
+    """
+    return value is not None and bool(str(value).strip())
 
 
 def spawn(coro) -> asyncio.Task:
@@ -102,8 +130,9 @@ def approval_for(seat: Seat):
 
 
 def open_session_seat(sid: str, *, allow_missing: bool,
-                      workspace: str | Path | None = None) -> Seat:
-    """取/建一个会话的 Seat（不切换焦点）。
+                      workspace: str | Path | None = None, create_only: bool = False,
+                      focus: bool = False) -> Seat:
+    """取/建一个会话的 Seat，默认保留焦点，显式切换时在登记的同时更新焦点。
 
     Seat get-or-create 语义：同一 sid 第二次调用复用已有 Seat（其 agent
     若在跑继续跑、事件日志自然延续），而不是重建——这正是并发隔离的要义：
@@ -122,40 +151,37 @@ def open_session_seat(sid: str, *, allow_missing: bool,
     - 老会话（本功能之前建的，日志里没有这条事件）：跟随**宿主默认工作区**，
       并且**不回头改写它的日志**（历史保持原样）。
     """
-    log_path = (state.sessions_dir or Path('.sessions')) / f'{sid}.jsonl'
-    if not allow_missing and not log_path.exists():
-        raise HTTPException(404, f'session {sid!r} not found')
-    seat = state.seats.get(sid)
-    if seat is not None:
-        if workspace:
-            raise HTTPException(400, WORKSPACE_FIXED_MESSAGE)
-        seat.last_used = time.monotonic()      # 复用也算"用过"（冷却是 LRU 式挑最久没用）
-        # 上次创建时记的"已释放"是**过去**的事，复用不能再报一遍（前端会弹误导提示）
-        seat.evicted = []
-        return seat
-    # 新会话 = 磁盘上还没有它的文件；**空文件就是"这个会话存在"的事实**，所以这里用
-    # `exist_ok=False` **原子占坑**（不是先 exists() 再 touch()）：两个进程/两个请求同时
-    # 判定"这个 id 还没人用"时，只有一个能把文件建出来，另一个拿到 FileExistsError → 退回
-    # "已有会话"语义（工作区从那个文件里读）。单 worker 下这段本来没有 await、切不开，
-    # 但多 worker（各自内存、只共享磁盘）就是这么撞的。
-    # 快路没命中：加锁后**再查一次**（等锁期间别人可能已经建好），仍无才真正创建。
+    validate_sid(sid)
+    # 打开、删除同一个 id 共用锁。等锁后再检查文件，不能把刚删掉的会话当空白会话重建。
     with _lock_for(sid):
-        seat = state.seats.get(sid)
-        if seat is not None:
-            if workspace:
-                raise HTTPException(400, WORKSPACE_FIXED_MESSAGE)
-            seat.last_used = time.monotonic()
-            seat.evicted = []
-            return seat
-        return _create_seat(sid, log_path=log_path, allow_missing=allow_missing,
-                            workspace=workspace)
+        log_path = _session_path(sid)
+        if create_only and sid in state.retired_sids:
+            raise SessionIdInUse(sid)
+        if not allow_missing and not log_path.exists():
+            raise HTTPException(404, f'session {sid!r} not found')
+        with _registry_guard:
+            seat = state.seats.get(sid)
+            if seat is not None:
+                if create_only:
+                    raise SessionIdInUse(sid)
+                if _has_workspace_selection(workspace):
+                    raise HTTPException(400, WORKSPACE_FIXED_MESSAGE)
+                seat.last_used = time.monotonic()
+                seat.evicted = []
+                if focus:
+                    _focus(seat)
+                return seat
+        return _create_seat(sid, log_path=log_path, create_only=create_only,
+                            workspace=workspace, focus=focus)
 
 
-def _create_seat(sid: str, *, log_path: Path, allow_missing: bool,
-                 workspace: str | Path | None) -> Seat:
+def _create_seat(sid: str, *, log_path: Path, create_only: bool,
+                 workspace: str | Path | None, focus: bool) -> Seat:
     """真正创建席位——**只在 `open_session_seat` 的按 sid 锁内调用**。"""
     is_new = not log_path.exists()
     if is_new:
+        # 先校验再建文件。目录无效时，列表中不能留下一个从未创建成功的空会话。
+        resolved = _resolve_seat_workspace(workspace=workspace, logged=None)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             log_path.touch(exist_ok=False)
@@ -163,7 +189,10 @@ def _create_seat(sid: str, *, log_path: Path, allow_missing: bool,
             # 刚刚被别的进程抢先建了：当**已有会话**处理（我们不知道它记的工作区，
             # 也不会拿自己的 workspace 去覆盖它——那正是"静默换根"）
             is_new = False
-    if not is_new and workspace:
+    if not is_new and create_only:
+        # 同秒的新建请求可能同时选中这个 id，此时只能换号，不能复用赢家的会话。
+        raise SessionIdInUse(sid)
+    if not is_new and _has_workspace_selection(workspace):
         raise HTTPException(400, WORKSPACE_FIXED_MESSAGE)
     session = Session(id=sid)
     if log_path.exists():
@@ -176,8 +205,8 @@ def _create_seat(sid: str, *, log_path: Path, allow_missing: bool,
     if repaired:
         print(f'[repair] session {sid}: {len(repaired)} dangling tool call(s) repaired',
               flush=True)
-    resolved = _resolve_seat_workspace(workspace=workspace if is_new else None,
-                                       logged=session.workspace() if not is_new else None)
+    if not is_new:
+        resolved = _resolve_seat_workspace(workspace=None, logged=session.workspace())
     if is_new:
         # 空文件已在上面原子占坑时建好（列表可见、可切换——"会话存在 = 有文件"）
         # source 用**去掉空白后**是否还有内容来判断：前端清空输入框提交的空串等于"没选"，
@@ -198,7 +227,6 @@ def _create_seat(sid: str, *, log_path: Path, allow_missing: bool,
     # **建完 agent 才登记**：创建现在跑在线程池里，而事件循环仍在服务——先登记的话，
     # 别的请求会查到"已登记但 agent 还是 None"的席位（`/chat` 里那句 assert 会 500）。
     # 审批钩子闭包引用的是 `seat` 对象本身，不依赖注册；审批只会在回合开始后触发。
-    state.seats[sid] = seat
     # 新建席位之后再看要不要冷却释放（issue #46 ①）：**只在这里触发**，不搞后台任务——
     # "打开新会话"正是常驻席位增长的那一刻，在这里收口最简单也最好测。
     # `keep` 传 sid（刚建的这个）与焦点会话：前端正在看的那个绝不能放。
@@ -212,8 +240,61 @@ def _create_seat(sid: str, *, log_path: Path, allow_missing: bool,
     # 把所有空闲席位逐个踢到只剩 `keep` 与焦点（自查发现的边界 bug）
     configured = getattr(getattr(state, 'args', None), 'max_open_seats', None)
     limit = max(1, configured) if configured else MAX_OPEN_SEATS
-    seat.evicted = evict_idle_seats(keep=sid, max_open=limit)
+    with _registry_guard:
+        state.seats[sid] = seat
+        seat.evicted = evict_idle_seats(keep=sid, max_open=limit)
+        if focus:
+            _focus(seat)
     return seat
+
+
+def _can_release(seat: Seat) -> bool:
+    """前台回合可以先结束，后台工具收尾时仍需向这份日志追加结果。"""
+    return seat.sid not in _compacting and seat.is_idle() and (seat.agent is None or not any(
+        job.status in (RUNNING, STOPPING) for job in seat.agent.jobs.list_for(seat.sid)
+    ))
+
+
+def try_begin_compaction(sid: str, seat: Seat | None = None) -> bool:
+    """手动压缩要与释放、删除、聊天共用同一把锁，保证同一会话只有一方能改日志。"""
+    with _registry_guard:
+        if sid in _compacting:
+            return False
+        if seat is not None and (state.seats.get(sid) is not seat or not seat.is_idle()):
+            return False
+        _compacting.add(sid)
+        return True
+
+
+def end_compaction(sid: str) -> None:
+    with _registry_guard:
+        _compacting.discard(sid)
+
+
+def session_activity() -> dict[str, str]:
+    """只投影占用前台的席位。其他页面只能看状态，审批参数与流仍由发起页持有。"""
+    active: dict[str, str] = {}
+    with _registry_guard:
+        for sid, seat in state.seats.items():
+            if sid in _compacting:
+                active[sid] = 'compacting'
+            elif seat.approvals:
+                active[sid] = 'approval'
+            elif not seat.is_idle():
+                active[sid] = 'running'
+    return active
+
+
+def claim_stream(seat: Seat, queue: asyncio.Queue) -> None:
+    """每个会话只允许一个活跃流。第二个请求不能接管第一个请求的审批队列。"""
+    with _registry_guard:
+        if state.seats.get(seat.sid) is not seat:
+            raise HTTPException(409, 'session was closed — reopen it first')
+        if seat.sid in _compacting:
+            raise HTTPException(409, 'compaction already in progress for this session')
+        if not seat.is_idle():
+            raise HTTPException(409, 'session already has an active chat — use /steer instead')
+        seat.queue = queue
 
 
 def evict_idle_seats(keep: str, *, max_open: int = MAX_OPEN_SEATS) -> list[str]:
@@ -233,7 +314,7 @@ def evict_idle_seats(keep: str, *, max_open: int = MAX_OPEN_SEATS) -> list[str]:
     protected = {keep, state.current_sid}
     while len(state.seats) > max_open:
         candidates = [seat for seat in state.seats.values()
-                      if seat.sid not in protected and seat.is_idle()]
+                      if seat.sid not in protected and _can_release(seat)]
         if not candidates:
             break                     # 全是活跃/受保护的：宁可超编，也不拔进行中的回合
         victim = min(candidates, key=lambda seat: seat.last_used)
@@ -266,10 +347,10 @@ def _resolve_seat_workspace(*, workspace: str | Path | None, logged: str | None)
     """
     assert state.args is not None
     default = Path(state.args.workspace)
-    if workspace:
+    if _has_workspace_selection(workspace):
         try:
             return resolve_workspace(workspace, default=default)
-        except ValueError as error:
+        except (ValueError, RuntimeError, OSError) as error:
             raise HTTPException(400, str(error)) from error
     recorded_text = str(logged or '').strip()
     if recorded_text:
@@ -284,30 +365,90 @@ def _resolve_seat_workspace(*, workspace: str | Path | None, logged: str | None)
     return resolve_workspace(None, default=default)
 
 
-def open_session(sid: str, *, allow_missing: bool,
-                 workspace: str | Path | None = None) -> dict:
-    """打开/切换到会话：Seat get-or-create + 设置焦点别名，返回该会话的完整投影。"""
-    seat = open_session_seat(sid, allow_missing=allow_missing, workspace=workspace)
+def _focus(seat: Seat) -> None:
+    """三处焦点别名一起更新，切换和删除当前会话共用同一份逻辑。"""
     state.session = seat.session
     state.agent = seat.agent
-    state.current_sid = sid
+    state.current_sid = seat.sid
+
+
+def open_session(sid: str, *, allow_missing: bool,
+                 workspace: str | Path | None = None, create_only: bool = False) -> dict:
+    """打开/切换到会话：Seat get-or-create + 设置焦点别名，返回该会话的完整投影。"""
+    seat = open_session_seat(sid, allow_missing=allow_missing, workspace=workspace,
+                             create_only=create_only, focus=True)
+    return {**session_snapshot(seat), 'evicted': list(seat.evicted)}
+
+
+def session_snapshot(seat: Seat) -> dict:
+    """切换与只读刷新共用投影。先看活动状态，即使投影期间结束，观察页也会再刷新一次。"""
     return {
-        'id': sid,
+        'id': seat.sid,
+        'activity': session_activity().get(seat.sid),
         'workspace': str(seat.args.workspace),     # 本会话的工作区（顶栏/相对路径显示用）
         'history': history_payloads(seat.session),
         'todos': fold_todos(seat.session) or [],   # 当前 todo 投影：切换会话时恢复 dock
         'queue': queue_rows(seat.agent),           # 待处理队列投影：切换会话时恢复队列区
         'context': context_payload(seat.session),  # 上下文占用：切换会话时恢复圆环
-        # 本次打开**连带释放掉**的其它席位（issue #54 ②）：回收不能是静默的——
-        # 前端据此提示"该会话已释放，点击重开"，而不是等下一次请求撞 404 才知道。
-        'evicted': list(seat.evicted),
     }
 
 
 def validate_sid(sid: str) -> None:
     """会话 id 只允许安全字符（防路径穿越：.sessions/../.env 之类）。"""
-    if not sid or sid != Path(sid).name or '..' in sid:
+    if (not isinstance(sid, str) or not sid.strip() or sid != Path(sid).name
+            or '..' in sid or '\\' in sid or '\0' in sid):
         raise HTTPException(400, f'invalid session id: {sid!r}')
+
+
+def delete_session_file(sid: str, *, switch_if_active: bool) -> dict | None:
+    """删除空闲会话。若焦点会话没有可接替的席位，返回 None 让路由在锁外新建。
+
+    同一 id 的打开与删除互斥，检查空闲、删文件、清席位和切焦点也需一次完成。
+    先删文件再切焦点，文件被占用等异常不会让浏览器突然切到别处。
+    """
+    directory = state.sessions_dir or Path('.sessions')
+    with _lock_for(sid), _registry_guard:
+        path = _session_path(sid)
+        active = sid == state.current_sid
+        if active and not switch_if_active:
+            raise HTTPException(400, 'cannot delete the active session — switch away first')
+        seat = state.seats.get(sid)
+        if seat is not None and not _can_release(seat):
+            raise HTTPException(409, 'cannot delete a busy session')
+        if not path.is_file():
+            raise HTTPException(404, f'session {sid!r} not found')
+        replacement = None
+        if active:
+            # 优先复用最近打开的有效工作区。不要为了删除一个会话而重放其他大日志。
+            replacement = max(
+                (other for other in state.seats.values()
+                 if other.sid != sid and (directory / f'{other.sid}.jsonl').is_file()
+                 and Path(other.args.workspace).is_dir()),
+                key=lambda other: other.last_used, default=None,
+            )
+            if replacement is None:
+                return None
+        path.unlink()
+        # 另一页可能还在给刚删除的会话发消息。即使它要求日志必须存在，
+        # 同秒复用编号也会把消息送给新工作区。只需保留当前秒内退役的编号。
+        base = f'web-{int(time.time())}'
+        state.retired_sids = {key for key in state.retired_sids if key == base or key.startswith(base + '-')}
+        if sid == base or sid.startswith(base + '-'):
+            state.retired_sids.add(sid)
+        state.seats.pop(sid, None)
+        if replacement is not None:
+            _focus(replacement)
+        return {'deleted': sid, 'current_sid': state.current_sid}
+
+
+def append_auto_title_if_current(seat: Seat, title: str) -> None:
+    """标题生成期间，用户可能已经手动改名、删除会话或重开同名会话。"""
+    with _registry_guard:
+        if state.seats.get(seat.sid) is not seat:
+            return
+        if any(event.type == 'session/title' for event in seat.session.events):
+            return
+        seat.session.append('session/title', {'title': title, 'source': 'auto'})
 
 
 def scan_sessions() -> list[dict]:
@@ -333,9 +474,13 @@ def scan_sessions() -> list[dict]:
                          if state.args is not None else '')
     items: list[dict] = []
     for path in sorted((state.sessions_dir or Path('.sessions')).glob('*.jsonl')):
-        # checkpoint 判据与召回共用同一个标记（别在这里写第二个字面量）：合成消息
-        # 不算"用户话"，也不该拿 checkpoint 的前导文字当列表摘要
-        scan = scan_log(path, checkpoint_mark=CHECKPOINT_MARK)
+        # 与召回共用扫描规则。按日志中的替换操作排除压缩点，标记只用于兼容旧记录。
+        try:
+            scan = scan_log(path, checkpoint_mark=CHECKPOINT_MARK)
+            updated = path.stat().st_mtime
+        except FileNotFoundError:
+            # 列目录与读日志之间，另一个标签页可能已经删掉了这条会话。
+            continue
         # 归一化走 `normalize_recorded_workspace`：列表与 seat 必须**同一条规则**
         # （否则"列表显示 rel-ws、工具在 <cwd>/rel-ws"这类不一致最难查）；解析失败
         # （坏路径/循环链接）就退回原字符串——列表只是信息，不该因一条坏记录整页报错。
@@ -350,7 +495,7 @@ def scan_sessions() -> list[dict]:
         items.append({
             'id': path.stem,
             'events': scan.events,
-            'updated': path.stat().st_mtime,
+            'updated': updated,
             'title': scan.title or None,
             'title_source': scan.title_source or None,
             'summary': scan.title or scan.summary or '(empty)',  # 标题优先，摘要兜底
@@ -367,14 +512,16 @@ def append_title(sid: str, title: str, source: str) -> None:
     优先用该会话的 Seat（在跑/打开过的会话直接 append，不打断 agent）；
     否则临时重放目标日志 + bind_store append（从列表里改没打开过的会话）。
     """
-    seat = state.seats.get(sid)
-    if seat is not None:
-        seat.session.append('session/title', {'title': title, 'source': source})
-        return
-    path = (state.sessions_dir or Path('.sessions')) / f'{sid}.jsonl'
-    if not path.exists():
-        raise HTTPException(404, f'session {sid!r} not found')
-    # 只为了追加一条 title：更不该把整份日志（含帧）读进来
-    temp = Session.from_path(path, sid)
-    temp.bind_store(path)
-    temp.append('session/title', {'title': title, 'source': source})
+    with _lock_for(sid):
+        with _registry_guard:
+            seat = state.seats.get(sid)
+            if seat is not None:
+                seat.session.append('session/title', {'title': title, 'source': source})
+                return
+        path = _session_path(sid)
+        if not path.exists():
+            raise HTTPException(404, f'session {sid!r} not found')
+        # 只锁住这一条日志。重放时别的会话仍可切换或开始聊天。
+        temp = Session.from_path(path, sid)
+        temp.bind_store(path)
+        temp.append('session/title', {'title': title, 'source': source})

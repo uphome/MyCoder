@@ -1,7 +1,7 @@
 .dialog {
   --modal-header-gap: 7px;
-  width: 760px;
-  height: 500px;
+  width: 700px;
+  height: 430px;
   max-height: calc(100vh - 32px);
   padding: 19px 24px 22px;
 }
@@ -87,16 +87,8 @@
 .row {
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 8px;
-}
-
-.text {
-  display: flex;
-  flex: 1 0 0;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  padding-right: 48px;
 }
 
 .label {
@@ -104,46 +96,26 @@
   line-height: 22px;
 }
 
-.uploadButton {
-  padding: 0 13px;
+.description,
+.serverInfo dt {
+  font-size: 12px;
+  line-height: 18px;
+  color: var(--dsw-alias-label-tertiary);
 }
 
-.locationCell {
-  flex-wrap: wrap;
+.serverInfo {
+  flex-shrink: 0;
+  margin: 0;
+
+  dd {
+    margin: 4px 0 0;
+    overflow-wrap: anywhere;
+  }
 }
 
-.locationCell .text {
-  flex: 1 0 auto;
-  padding-right: 8px;
-}
-
-.locationSelectors {
-  display: flex;
-  flex-wrap: nowrap;
-  align-items: flex-start;
-  justify-content: flex-end;
-  gap: 16px;
-  min-width: 0;
-  max-width: 100%;
-}
-
-.locationSelectors > button {
-  flex-shrink: 1;
-  min-width: 0;
-  text-align: start;
-}
-
-.provinceSelect {
-  width: 159px;
-}
-
-.locationSelectors > .citySelect {
-  min-width: 120px;
-  width: 120px;
-}
-
-.regionSelect {
-  max-width: min(285px, 100%);
+.legacyLink {
+  color: var(--dsw-alias-brand-text);
+  text-underline-offset: 3px;
 }
 
 .theme {
@@ -190,12 +162,6 @@
   &:focus-visible {
     box-shadow: 0 0 0 2px var(--dsw-alias-button-primary-fill);
   }
-}
-
-.description {
-  font-size: 12px;
-  line-height: 18px;
-  color: var(--dsw-alias-label-tertiary);
 }
 
 .error {
@@ -293,8 +259,7 @@
     align-self: flex-end;
     width: 100%;
     max-width: none;
-    height: calc(100% - 64px);
-    max-height: 800px;
+    height: min(540px, calc(100% - 64px));
     border-radius: 24px 24px 0 0;
   }
 
@@ -333,32 +298,13 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 
-  .text {
-    padding-right: 8px;
+  .themeOptions {
+    gap: 8px;
   }
 
-  .cellButton {
-    flex-shrink: 0;
-    min-height: 44px;
-  }
-
-  .locationCell {
-    gap: 12px;
-  }
-
-  .locationCell .text {
-    flex-basis: 100%;
-    padding-right: 0;
-  }
-
-  .locationSelectors {
-    width: 100%;
-    gap: 12px;
-  }
-
-  .provinceSelect,
-  .citySelect {
-    flex: 1 1 auto;
+  .themeOption {
+    min-width: 0;
+    padding-inline: 4px;
   }
 
   .apiKey {
@@ -378,10 +324,6 @@
   .apiKeySaved svg {
     width: 20px;
     height: 20px;
-  }
-
-  .cellButton svg {
-    display: none;
   }
 }
 
@@ -404,39 +346,5 @@
   &:disabled {
     opacity: 0.45;
     cursor: default;
-  }
-}
-
-.importConfirm {
-  padding-top: 26px;
-  padding-bottom: 24px;
-}
-
-.importConfirmText {
-  color: var(--dsw-alias-label-primary);
-}
-
-.deleteConfirm {
-  max-height: calc(100dvh - 32px);
-  overflow-y: auto;
-}
-
-.deleteActions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: flex-end;
-  gap: 8px;
-  width: 100%;
-}
-
-@media not all and (min-width: 768px) {
-  .deleteActions > button {
-    min-height: 44px;
-    height: auto;
-    padding-top: 10px;
-    padding-bottom: 10px;
-    white-space: normal;
-    overflow-wrap: anywhere;
-    max-width: 100%;
   }
 }

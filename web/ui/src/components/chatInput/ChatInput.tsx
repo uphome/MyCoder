@@ -1,291 +1,134 @@
 import clsx from 'clsx'
-import { memo, useCallback, useEffect, useLayoutEffect, useRef } from 'react'
-import {
-  IconGlobeLanguageOutline14,
-  IconPaperclipOutline16,
-  IconSendOutline16,
-  IconStopFill16,
-  IconThinkOutline14,
-} from '../base/icons.js'
-import { setSearch, setThinking, useSettings } from '../../services/settings.js'
+import { memo, useRef, useState } from 'react'
+import { IconChevronDownOutline14, IconSendOutline16, IconStopFill16 } from '../base/icons.js'
+import { Button } from '../base/Button.js'
+import { Modal } from '../base/Modal.js'
 import { useIsMobile } from '../../app/viewport.js'
-import { sendMessage, stopReply, useChatStore } from '../../services/chat/store.js'
-import {
-  addDraftFiles,
-  EMPTY_DRAFT,
-  getDraft,
-  prepareDraftMessage,
-  removeDraftAttachment,
-  retryDraftAttachment,
-  setDraftText,
-  useDrafts,
-} from '../../services/chat/drafts.js'
-import { stopReadAloud } from '../../services/speech/readAloud.js'
-import { IconButton } from '../base/IconButton.js'
-import { Tooltip } from '../base/Tooltip.js'
-import { ensureApiKey } from '../settings/settingsDialogState.js'
-import { DragMask, useFileDrop } from './DragMask.js'
-import { showToast } from '../base/toastState.js'
-import { ACCEPT, useUploads } from '../../services/attachments.js'
-import { DraftAttachments } from './DraftAttachments.js'
-import { useVoiceInput } from './useVoiceInput.js'
-import { VoiceButton } from './VoiceButton.js'
-import { Spectrum } from './Spectrum.js'
+import { setDraftText, useDrafts } from '../../services/chat/drafts.js'
+import { sendMessage, setWorkspace, stopReply, useChatStore } from '../../services/chat/store.js'
 import { useTranslate } from '../../i18n/index.js'
+import { ContextDock } from '../messages/AgentActivity.js'
+import { openSettings } from '../settings/settingsDialogState.js'
 import styles from './ChatInput.module.css'
 
-/** 输入框：自适应高度的文本框 + 文件 + 深度思考与智能搜索开关 + 语音输入 + 发送 / 停止 */
-export const ChatInput = memo(function ChatInput({ sessionId }: { sessionId: string | null }) {
-  // 切换目标时释放录音、转写和 DOM 状态；文字与附件由草稿服务保留。
-  return <Input key={sessionId === null ? 'new' : `session:${sessionId}`} sessionId={sessionId} />
-})
-
-const Input = ({ sessionId }: { sessionId: string | null }) => {
+/** 新对话可以选择目录。打开已有对话时只能查看，以免把同一份日志指向另一棵目录树。 */
+const Workspace = ({ sessionId }: { sessionId: string | null }) => {
   const t = useTranslate()
-  const draft = useDrafts((state) => state.drafts.get(sessionId) ?? EMPTY_DRAFT)
-  const { text, attachments } = draft
-  const setText = (value: string) => setDraftText(sessionId, value)
-  const draftReady = useUploads((state) => prepareDraftMessage(draft, state.tasks) !== null)
-  const streaming = useChatStore(
-    (state) => sessionId !== null && Object.hasOwn(state.streaming, sessionId)
-  )
-  const thinking = useSettings((state) => state.thinking)
-  const importingHistory = useChatStore((state) => state.importingHistory)
-  const isMobile = useIsMobile()
-  const search = useSettings((state) => state.search)
-  const fileInputRef = useRef<HTMLInputElement>(null)
-  const textareaRef = useRef<HTMLTextAreaElement>(null)
-  const togglesRef = useRef<HTMLDivElement>(null)
-
-  useLayoutEffect(() => {
-    const toggles = togglesRef.current
-    if (!toggles) {
-      return
-    }
-
-    const updateLabels = () => {
-      toggles.classList.remove(styles.collapsedToggles)
-      toggles.classList.toggle(styles.collapsedToggles, toggles.scrollWidth > toggles.clientWidth)
-    }
-
-    updateLabels()
-    const observer = new ResizeObserver(updateLabels)
-    observer.observe(toggles)
-    return () => observer.disconnect()
-  }, [t])
-
-  const acceptFiles = (files: File[]) => {
-    if (files.length === 0 || useChatStore.getState().importingHistory || !ensureApiKey()) {
-      return
-    }
-    const error = addDraftFiles(sessionId, files, useSettings.getState().apiKey ?? '')
-    if (error) {
-      showToast(error)
-    }
+  const meta = useChatStore((state) => state.meta)
+  const path = useChatStore((state) => sessionId === null
+    ? state.workspace || state.meta?.workspace
+    : state.sessionCache[sessionId]?.workspace) ?? ''
+  const [draft, setDraft] = useState<string | null>(null)
+  const close = () => setDraft(null)
+  const apply = () => {
+    setWorkspace(draft?.trim() || meta?.workspace || '')
+    close()
   }
-  const retryFile = useCallback(
-    (id: string) => {
-      if (!useChatStore.getState().importingHistory && ensureApiKey()) {
-        retryDraftAttachment(sessionId, id, useSettings.getState().apiKey ?? '')
-      }
-    },
-    [sessionId]
+  const editable = sessionId === null
+  const label = editable ? t('workspaceLabel') : t('workspaceFixed')
+  const folder = path.split(/[\\/]/).filter(Boolean).at(-1) || path
+  return (
+    <>
+      <button type="button" className={styles.workspace} title={path}
+        aria-label={label + ' · ' + path} onClick={() => setDraft(path)}>
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor"
+          strokeWidth="1.7" strokeLinejoin="round" aria-hidden>
+          <path d="M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+        </svg>
+        <span>{folder || t('workspaceLabel')}</span>
+        {editable && <IconChevronDownOutline14 />}
+      </button>
+      {draft !== null && (
+        <Modal title={label} onClose={close} closable
+          footer={editable && <>
+            <Button variant="outlined" onClick={() => setDraft(meta?.workspace ?? '')}>{t('workspaceDefault')}</Button>
+            <Button onClick={apply}>{t('workspaceApply')}</Button>
+          </>}>
+          {editable ? <>
+            <input aria-label={t('workspaceLabel')} value={draft} autoFocus
+              onFocus={(event) => event.target.select()}
+              onChange={(event) => setDraft(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+                  apply()
+                }
+              }}
+              placeholder={t('workspaceExample')} className={styles.pathInput} />
+            <p className={styles.hint}>{t('workspaceHint', { cwd: meta?.cwd ?? '' })}</p>
+          </> : <div className={styles.path}>{path}</div>}
+        </Modal>
+      )}
+    </>
   )
-  const removeFile = useCallback(
-    (id: string) => {
-      if (!useChatStore.getState().importingHistory) {
-        removeDraftAttachment(sessionId, id)
-      }
-    },
-    [sessionId]
-  )
-  const dragging = useFileDrop(acceptFiles)
+}
 
-  /** 转写结果插入到光标处，并把光标移到插入内容之后 */
-  const voice = useVoiceInput((transcript) => {
-    const textarea = textareaRef.current
-    const current = getDraft(sessionId).text
-    const start = textarea?.selectionStart ?? current.length
-    const end = textarea?.selectionEnd ?? current.length
-    setText(current.slice(0, start) + transcript + current.slice(end))
-    requestAnimationFrame(() => {
-      textarea?.focus({ preventScroll: true })
-      textarea?.setSelectionRange(start + transcript.length, start + transcript.length)
-    })
-  })
-
-  // 欢迎页导入后会话 ID 不变，不能依赖卸载取消语音；订阅开始事件也覆盖快速完成的导入。
-  const cancelVoice = voice.cancel
-  useEffect(
-    () =>
-      useChatStore.subscribe((state, previous) => {
-        if (state.importingHistory && !previous.importingHistory) {
-          cancelVoice()
-        }
-      }),
-    [cancelVoice]
-  )
-
-  // 移动端录音时用频谱替代输入框内容
-  const recording = voice.status === 'recording'
-
-  // 排队、上传中或上传失败的附件都留在输入框，全部上传成功后才能发送
-  const canSend = !importingHistory && !streaming && voice.status === 'idle' && draftReady
-
+/** 输入框复用上游布局，运行模式来自宿主，正在执行时另留一个明确的插队入口。 */
+export const ChatInput = memo(function ChatInput({ sessionId }: { sessionId: string | null }) {
+  const t = useTranslate()
+  const isMobile = useIsMobile()
+  const text = useDrafts((state) => state.drafts.get(sessionId)?.text ?? '')
+  const streaming = useChatStore((state) => sessionId !== null && Object.hasOwn(state.streaming, sessionId))
+  const remote = useChatStore((state) => sessionId === null ? undefined : state.remote.get(sessionId))
+  const busy = useChatStore((state) => sessionId === null ? state.creating : state.compacting.includes(sessionId))
+  const meta = useChatStore((state) => state.meta)
+  const textareaRef = useRef<HTMLTextAreaElement>(null)
+  const canSend = !!text.trim() && !busy && !remote
   const send = () => {
-    if (
-      useChatStore.getState().importingHistory ||
-      voice.status !== 'idle' ||
-      !prepareDraftMessage(getDraft(sessionId), useUploads.getState().tasks)
-    ) {
+    if (!canSend) {
       return
     }
-    // 文本与上传完成态由提交动作读取最新快照，不使用上一次渲染的草稿。
-    if (!ensureApiKey() || !sendMessage(sessionId)) {
-      return
-    }
-    stopReadAloud()
+    void sendMessage(sessionId)
     if (isMobile) {
       textareaRef.current?.blur()
     } else {
       textareaRef.current?.focus()
     }
   }
-
+  const placeholder = t(streaming ? 'agentSteerHint' : 'chatInputPlaceholderChat')
   return (
-    <div
-      className={clsx(styles.wrapper, sessionId === null ? styles.home : styles.session)}
-      onClick={(event) => {
-        if (event.target === event.currentTarget) {
-          textareaRef.current?.focus({ preventScroll: true })
-        }
-      }}
-    >
-      <DraftAttachments items={attachments} onRetry={retryFile} onRemove={removeFile} />
+    <div className={clsx(styles.wrapper, sessionId === null ? styles.home : styles.session)}>
+      {remote && <div className={styles.remote} role="status">
+        {t(remote === 'approval' ? 'agentOtherApproval' : 'agentOtherTab')}
+      </div>}
       <div className={styles.textareaWrapper}>
         <textarea
           ref={textareaRef}
-          className={clsx(styles.textarea, recording && isMobile && styles.textareaHidden)}
-          placeholder={t('chatInputPlaceholderChat')}
+          className={styles.textarea}
+          placeholder={placeholder}
+          aria-label={placeholder}
           rows={2}
-          // 移动端不自动聚焦，避免一打开就弹出键盘
           autoFocus={!isMobile}
-          disabled={importingHistory}
           value={text}
-          onChange={(event) => setText(event.target.value)}
-          onMouseDown={(event) => {
-            // 首次点击时手动聚焦，避免 Safari 把整个页面滚到输入框位置。
-            if (isMobile && event.button === 0 && document.activeElement !== event.currentTarget) {
-              event.preventDefault()
-              event.currentTarget.focus({ preventScroll: true })
-            }
-          }}
+          disabled={busy}
+          onChange={(event) => setDraftText(sessionId, event.target.value)}
           onKeyDown={(event) => {
             if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
               event.preventDefault()
               send()
             }
           }}
-          onPaste={(event) => {
-            const files = Array.from(event.clipboardData.files)
-            if (files.length > 0) {
-              event.preventDefault()
-              acceptFiles(files)
-            }
-          }}
         />
-        {recording && isMobile ? <Spectrum getAnalyser={voice.getAnalyser} /> : null}
-        <div className={styles.mirror} aria-hidden>
-          {`${text}\n`}
-        </div>
+        <div className={styles.mirror} aria-hidden>{text + '\n'}</div>
       </div>
       <div className={styles.functionRow}>
-        {/* 深度思考 / 智能搜索开关，tooltip 在按钮上方 */}
-        <div ref={togglesRef} className={styles.toggles}>
-          <Tooltip content={t('deactivatedThinkTooltip')}>
-            <button
-              type="button"
-              className={clsx(styles.toggle, thinking && styles.selected)}
-              aria-label={t('thinkingSwitch')}
-              aria-pressed={thinking}
-              onClick={() => setThinking(!thinking)}
-            >
-              <IconThinkOutline14 />
-              <span className={styles.toggleLabel}>{t('thinkingSwitch')}</span>
-            </button>
-          </Tooltip>
-          <Tooltip content={t('deactivatedSearchTooltip')}>
-            <button
-              type="button"
-              className={clsx(styles.toggle, search && styles.selected)}
-              aria-label={t('search')}
-              aria-pressed={search}
-              onClick={() => setSearch(!search)}
-            >
-              <IconGlobeLanguageOutline14 />
-              <span className={styles.toggleLabel}>{t('search')}</span>
-            </button>
-          </Tooltip>
+        <div className={styles.toggles}>
+          <Workspace key={sessionId} sessionId={sessionId} />
+          <button type="button" className={styles.mode} onClick={() => openSettings('data')}
+            title={meta?.fake ? t('agentDemoHint') : meta?.model}>
+            {meta?.fake ? t('agentDemo') : meta?.model}
+          </button>
         </div>
-        <div className={styles.right}>
-          <VoiceButton
-            status={voice.status}
-            disabled={!voice.available}
-            seconds={voice.seconds}
-            onClick={() => {
-              if (
-                voice.status !== 'idle' ||
-                (!useChatStore.getState().importingHistory && ensureApiKey())
-              ) {
-                void voice.toggle()
-              }
-            }}
-          />
-          <IconButton
-            size="m"
-            tone="primary"
-            icon={<IconPaperclipOutline16 />}
-            tooltip={t('uploadFile')}
-            disabled={importingHistory}
-            onClick={() => ensureApiKey() && fileInputRef.current?.click()}
-          />
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            hidden
-            accept={ACCEPT}
-            onChange={(event) => {
-              acceptFiles(Array.from(event.target.files ?? []))
-              event.target.value = ''
-            }}
-          />
-          {streaming && sessionId ? (
-            <button
-              type="button"
-              className={styles.sendButton}
-              aria-label={t('chatInputStopButtonTooltip')}
-              onClick={() => {
-                stopReadAloud()
-                stopReply(sessionId)
-              }}
-            >
-              <IconStopFill16 />
-            </button>
-          ) : (
-            <button
-              type="button"
-              className={clsx(styles.sendButton, !canSend && styles.disabled)}
-              aria-label={t('send')}
-              aria-disabled={!canSend}
-              onClick={send}
-            >
-              <IconSendOutline16 />
-            </button>
-          )}
-        </div>
+        {sessionId && <ContextDock key={sessionId} sid={sessionId} />}
+        {streaming && sessionId && (
+          <button type="button" className={styles.sendButton} aria-label={t('chatInputStopButtonTooltip')}
+            title={t('chatInputStopButtonTooltip')} onClick={() => stopReply(sessionId)}><IconStopFill16 /></button>
+        )}
+        {(!streaming || canSend) && (
+          <button type="button" className={clsx(styles.sendButton, !canSend && styles.disabled)}
+            aria-label={t(streaming ? 'agentSteer' : 'send')} title={t(streaming ? 'agentSteer' : 'send')}
+            disabled={!canSend} onClick={send}><IconSendOutline16 /></button>
+        )}
       </div>
-      {dragging ? <DragMask /> : null}
     </div>
   )
-}
+})

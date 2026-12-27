@@ -150,7 +150,11 @@ def register(registry, sessions_dir: Path, default_workspace: str = '') -> None:
             return ToolOutcome(content=error, is_error=True)
         raw_turn = args['turn']
         step = args.get('step')
-        offset = args.get('offset') or 1
+        # 只有缺省/显式 null 才使用 1。`or 1` 会把非法的 offset=0
+        # 静默改成 1，模型随后以为分页成功，却读到错误的页。
+        offset = args.get('offset')
+        if offset is None:
+            offset = 1
         if offset < 1:
             return ToolOutcome(
                 content=f'offset must be >= 1 (got {offset}); it is a 1-based line number',

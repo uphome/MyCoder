@@ -21,13 +21,13 @@
 | Web ContextMeter（占用圆环 + 会话账） | ✅ 已完成（占用快照圆环 + 点击面板：会话累计消耗 / 全会话缓存命中率） |
 | Web 会话并发隔离（seat 化） | ✅ 已完成（两会话并行互不干扰，见下节） |
 | steer 插队 + CLI REPL | ✅ 已完成（双队列第二队实战入口；CLI 无任务参数进 REPL） |
-| **Web 前端统一消息投影** | ✅ 已完成（前端 nodes 投影；实时 SSE 与 /history 收敛同一渲染，见下节） |
+| **Web 前端统一消息投影** | ✅ 已完成（复用 DeepSeek chat-demo 视觉层，[实时 SSE 与历史快照共用消息结构](docs/subsystems/web-projection.md)） |
 | **web_search（联网搜索）** | ✅ 已完成（DeepSeek 官方原生搜索，见下节） |
 | 阶段一收尾（更新 README / ARCHITECTURE 定稿） | ✅ 已完成（含 2026-09 架构重构与本文档同步） |
 
-> **2026-10-03 日志粒度（issue #51）**：流式帧不再落盘（Session.emit_stream 只喂实时 UI），每 step 落一条 ssistant/stream 汇总。实测同一份日志投影：**116.3 MB / 425,854 行 → 约 12.5 MB / 4,530 行**（帧占 89.3% 字节、98.9% 行）；内容完整性有机械证明（帧拼接 == 落盘的正文/参数/思维链）。见 [粒度那篇](docs/notes/implemented/feature/2026-10-03-stream-log-granularity.md)。
+> **2026-10-03 日志粒度（issue #51）**：流式帧不再落盘（Session.emit_stream 只喂实时 UI），每 step 落一条 `assistant/stream` 汇总。实测同一份日志投影：**116.3 MB / 425,854 行 → 约 12.5 MB / 4,530 行**（帧占 89.3% 字节、98.9% 行）；内容完整性有机械证明（帧拼接 == 落盘的正文/参数/思维链）。见 [粒度那篇](docs/notes/implemented/feature/2026-10-03-stream-log-granularity.md)。
 >
-> 当前全量测试：281 个（3 条平台相关 skip）——数字由 `tests/test_doc_numbers.py` **机械保证**
+> 当前共 324 个测试（4 条平台相关 skip）——数字由 `tests/test_doc_numbers.py` **机械保证**
 > （文档里任何测试数/行数与代码不符，那个门禁就会红；不再靠"记得同步"）。
 
 ## read_file 升级（已完成）
@@ -864,7 +864,7 @@ python eval/recall/export_sessions.py                       # 证据导出成可
 
 **验收**：`tests/test_loop.py` 三条新用例——失败后重试留档（含 code/message/turn/step/
 provider/model）+ 不进模型历史 / 取消留档且 `partial` 是半截文本（同时 `turn/end` 仍记
-`aborted`）/ `partial` 截断上限。全量 299 个测试（3 条 skip）。
+`aborted`）/ `partial` 截断上限。全量 324 个测试（4 条 skip）。
 
 ## 工具收敛（issue #2，2026-09-30 落地）
 

@@ -249,7 +249,12 @@ def message_text(message: Message) -> str:
 
 
 def is_checkpoint(event) -> bool:
-    return event.type == 'user/message' and CHECKPOINT_MARK in message_text(message_of(event))
+    """用日志操作识别压缩点，只有缺少操作字段的旧记录才需要看正文。"""
+    if event.type != 'user/message':
+        return False
+    if event.surface_op is not None:
+        return event.surface_op == 'replace'
+    return CHECKPOINT_MARK in message_text(message_of(event))
 
 
 def shadowed_seqs(session: Session) -> tuple[int, ...]:

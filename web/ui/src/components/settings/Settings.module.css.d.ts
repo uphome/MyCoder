@@ -7,19 +7,14 @@ declare const styles: {
   readonly "content": string;
   readonly "cell": string;
   readonly "row": string;
-  readonly "text": string;
   readonly "label": string;
-  readonly "uploadButton": string;
-  readonly "locationCell": string;
-  readonly "locationSelectors": string;
-  readonly "provinceSelect": string;
-  readonly "citySelect": string;
-  readonly "regionSelect": string;
+  readonly "description": string;
+  readonly "serverInfo": string;
+  readonly "legacyLink": string;
   readonly "theme": string;
   readonly "themeOptions": string;
   readonly "themeOption": string;
   readonly "themeOptionSelected": string;
-  readonly "description": string;
   readonly "error": string;
   readonly "apiKey": string;
   readonly "apiKeySaved": string;
@@ -27,12 +22,7 @@ declare const styles: {
   readonly "apiKeyMask": string;
   readonly "divider": string;
   readonly "confirm": string;
-  readonly "cellButton": string;
   readonly "mobileConfirm": string;
-  readonly "importConfirm": string;
-  readonly "importConfirmText": string;
-  readonly "deleteConfirm": string;
-  readonly "deleteActions": string;
 };
 export = styles;
 

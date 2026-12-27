@@ -25,7 +25,7 @@ type ConfigOptions = {
 
 /** 创建构建配置，支持自定义 API 地址和开发服务器选项 */
 export const createConfig = ({
-  apiOrigin = 'https://api.deepseek.com',
+  apiOrigin = '',
   devServer,
 }: ConfigOptions = {}): Configuration => ({
   mode: dev ? 'development' : 'production',
@@ -89,9 +89,14 @@ export const createConfig = ({
   devServer: { port: 8090, ...devServer },
 })
 
+// 开发页也使用相对路径，所有会话、聊天及审批接口一并转发到同一个宿主。
+const target = process.env.MYCODER_API_ORIGIN ?? 'http://127.0.0.1:8000'
 // eslint-disable-next-line import/no-default-export
-// MyCoder：默认**同源相对路径**（空串），即 /anthropic/v1/...、/chat 都打到托管本页的
-// 那个服务（我们自己的 FastAPI）。dev 时可设 MYCODER_API_ORIGIN=http://127.0.0.1:8000。
-export default defineConfig(
-  createConfig({ apiOrigin: process.env.MYCODER_API_ORIGIN ?? '' })
-)
+export default defineConfig(createConfig({
+  devServer: {
+    proxy: [{
+      context: ['/sessions', '/history', '/meta', '/chat', '/approval', '/queue', '/steer', '/compact', '/legacy', '/vendor', '/models'],
+      target,
+    }],
+  },
+}))

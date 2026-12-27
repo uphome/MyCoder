@@ -207,9 +207,13 @@ class FakeLlm:
     """按脚本逐次应答：每次 stream 调用消费一个脚本步，离线演示架构。"""
 
     def __init__(self, script: list[dict], provider: str = 'fake', model: str = 'fake-model') -> None:
-        self._script = list(script)
+        self.set_script(script)
         self.provider = provider
         self.model = model
+
+    def set_script(self, script: list[dict]) -> None:
+        """由宿主显式换一份脚本。没换时仍然只消费一次，便于测试控制请求次数。"""
+        self._script = list(script)
 
     async def stream(self, request: LlmRequest, signal=None) -> AsyncIterator[StreamChunk]:
         step: dict = self._script.pop(0) if self._script else {'text': '', 'finish_reason': 'stop'}

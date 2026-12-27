@@ -371,26 +371,21 @@ JSON 没有类型信息，用 `$xxx` 前缀 key 做类型标记：`$text`/`$tool
   `session_token_totals`），运行时不需要第二份记账状态——"记忆机制的直接受益"
 - **模型是否每次看到全部工具**：是。每次请求全量携带 tools 清单
 
-### 3.14 Web 前端也是投影：nodes 数组是浏览器里的"唯一事实源"
+### 3.14 Web 前端也是投影：DeepSeek 视觉层接入 MyCoder 日志
 
-后端"日志是唯一事实源、UI 是投影"的哲学一直延伸到浏览器 DOM。Web 前端
-**不再把 DOM 当状态**，只维护一份从日志重建的投影状态：
+后端“日志是唯一事实源、UI 是投影”的哲学延伸到浏览器。`web/ui/` 复用了
+`deepseek-ai/chat-demo` 的视觉层，协议与状态仍由 MyCoder 提供。浏览器端维护的是
+Zustand 中的会话投影，不把 DOM 或浏览器存储当作第二份事实源：
 
-- **投影** = `nodes` 有序数组（`web/index.html`），每类节点是不可变快照
-  数据：`user`（真人发言）/ `assistant`（一个应答 + 工具活动）/ `checkpoint`
-  （压缩摘要卡）。渲染器只读它画 DOM。
-- **两条路径同构**：实时 SSE 帧（chunk/reasoning/tool_call 带 `turn`/`step`
-  结构标记，`tool_result` 按 call_id 配对）与 `/history` 全量载荷喂进同一
-  构建逻辑，产出同一形状的节点——刷新/切会话 = 从 /history 重建投影，
-  实时流 = 同一投影尾部增量生长，**不存在两条独立的渲染路径**。
-- **回合分隔线从数据推导**：user 节点带 `turn`，出现新 turn 才画线；同
-  turn 的后续 user = steer 插队，不画新线（前端不自数 turnNo）。
-- **partialRender 降级为渲染优化**：段落固化（`.pseg`）只服务"最后一个
-  assistant 文本块如何平滑更新"，`_raw/_seg` 状态只活在 DOM 上，不再是
-  会话事实的一部分——任何时刻全量重画都一致。
-- 后端配合：`event_to_payload` 透传 turn/step、SSE 补 `turn_start` /
-  `user_message`（带 turn + message_id + 提交身份 rpc_id）/ `queue_update` 帧；
-  设计注记见 `web/PROJECTION_DESIGN.md`。
+- **历史投影**由 `services/chat/projection.ts` 把会话快照转换成统一的消息、工具和 checkpoint 结构。
+- **实时投影**由同一文件把 `/chat` 的 SSE 帧追加到相同结构，工具调用按 `call_id` 配对，
+  刷新或切换会话直接使用 `/sessions/{sid}/switch` 返回的快照，手动压缩后用 `/history?sid=…` 更新。
+- **服务端状态**由 `/sessions`、`/queue/update`、`/approval/respond`、`/compact` 和 `/steer`
+  管理。待处理队列、审批、todo、上下文占用等属于独立的运行时面板，不混进 durable 消息。
+- **跨标签页活动状态**由 `GET /sessions/activity` 提供。新版 `/ui/` 只同步开始/结束信号并轮询这份
+  live seat 投影，因此能显示其他标签页的运行、审批和压缩状态，却不会接管另一条 SSE 流。
+- **运行入口**是 `/ui/`，构建产物提交在 `web/ui/dist/`，所以部署时不需要 Node。
+  旧的单文件页面保留在 `/legacy`，用于兼容和对照。
 - **待处理消息按 placement 分区，恒定贴尾**（都不进 `nodes` 投影）：
   `queued`（next-turn）画在输入框上方的 `#queue-dock`；`steering`（next-step）
   画在消息流尾部 `#messages > .flow-tail` 的 pending 气泡。未 claim 的消息没有
@@ -835,7 +830,7 @@ DSH / PI / opencode / Codex 的对照见 [`prior-art.md`](prior-art.md) §11。
 | `web/` | Web 宿主（入口层）：`app.py` FastAPI 路由 + `init_web` + `main`；`state.py` `Seat`/`WebState`/`state`；`sessions.py` seat 生命周期 + 会话文件 + 审批钩子 + **每会话工作区**（解析、落 `session/workspace` 事件、从日志读回）；`titles.py` 自动会话标题；`payload.py` 纯函数投影（不依赖 FastAPI）。seat 化并发隔离（每 seat 一份 `args`，**只有 workspace 不同**）；事件透传 turn/step + turn_start/user_message（带 message_id/rpc_id）/queue_update 帧供前端投影；队列项操作 `POST /queue/update`；`POST /sessions/new` 可带 `{"workspace": "…"}` |
 | `app/compaction.py` | 上下文压缩引擎（四步事务 + checkpoint + 会话 token 累计账） |
 | `show_memory.py` | 教学脚本：重放日志展示"记忆 = 投影" |
-| `tests/` | 299 个测试，**按关注点分文件**（2026-09 从单文件 `test_demo.py` 拆出）：`test_values_session.py` 值/日志投影、`test_inbox.py` 队列、`test_prompt.py` 提示词、`test_llm.py` LLM 客户端/wire 格式、`test_loop.py` 框架循环（含运行时状态贡献者）、`test_tools.py` 工具、`test_todo.py`、`test_recovery.py` 自愈、`test_compaction.py` 压缩、`test_recall.py` 上下文召回（三层投影 + 两个工具 + 两轮审核回归）、`test_instructions.py` / `test_skills.py` 宿主直读、`test_web_search.py`、`test_web.py` Web 宿主（含每对话工作区）、`test_cli.py`；跨文件 helper 在 `conftest.py`；**`test_architecture.py`**（2 条：依赖方向 = 包结构——下层 import 上层当场红，白名单里的例外必须仍然真实存在，不许长僵尸）。3 条平台相关（Windows 建不了符号链接时 skip） |
+| `tests/` | 324 个测试，**按关注点分文件**（2026-09 从单文件 `test_demo.py` 拆出）：`test_values_session.py` 值/日志投影、`test_inbox.py` 队列、`test_prompt.py` 提示词、`test_llm.py` LLM 客户端/wire 格式、`test_loop.py` 框架循环（含运行时状态贡献者）、`test_tools.py` 工具、`test_todo.py`、`test_recovery.py` 自愈、`test_compaction.py` 压缩、`test_recall.py` 上下文召回（三层投影 + 两个工具 + 两轮审核回归）、`test_instructions.py` / `test_skills.py` 宿主直读、`test_web_search.py`、`test_web.py` Web 宿主（含每对话工作区）、`test_cli.py`；跨文件 helper 在 `conftest.py`；**`test_architecture.py`**（2 条：依赖方向 = 包结构——下层 import 上层当场红，白名单里的例外必须仍然真实存在，不许长僵尸）。4 条平台相关（Windows 建不了符号链接或 bash 时 skip） |
 
 ---
 
@@ -881,7 +876,7 @@ DSH / PI / opencode / Codex 的对照见 [`prior-art.md`](prior-art.md) §11。
 | max-tokens 粘性续写 | finish_reason=length 时自动继续（当前只记 max-tokens 收尾） | ⬜ 待做 |
 | token 计数与成本显示 | usage 已落日志，重放日志即可统计——记忆机制的直接受益 | ✅ 会话累计消耗 token + Web 圆环显示（app/compaction.py 的 `session_token_totals`） |
 | compaction 触发 | 上下文超限时压缩历史（harness 的 surface replace 区间遮蔽是方向） | ✅ 全套已完成：自动阈值 + 溢出恢复 + 手动按钮 |
-| **上下文召回（三层）** | 压缩丢了细节时能不能回到原文：L0 会话目录（状态栏）/ L1 用户话清单 / L2 回合明细（issue #3 的 M1） | ✅ 已落地（`app/recall.py` + `tools/recall.py`，30 条测试）+ **端到端验收已跑**（`eval/recall/`：受控构造 + R1/R2/R3 三臂；口径与实测见[验收方法学](notes/implemented/testing/2026-09-19-context-recall-evaluation.md)） |
+| **上下文召回（三层）** | 压缩丢了细节时能不能回到原文：L0 会话目录（状态栏）/ L1 用户话清单 / L2 回合明细（issue #3 的 M1） | ✅ 已落地（`app/recall.py` + `tools/recall.py`，36 条测试）+ **端到端验收已跑**（`eval/recall/`：受控构造 + R1/R2/R3 三臂；口径与实测见[验收方法学](notes/implemented/testing/2026-09-19-context-recall-evaluation.md)） |
 | request_error 钩子启用 | RATE_LIMIT 退避重试——钩子插座插上第一个电器 | ✅ 溢出恢复（上下文过长 → 压缩重试）已占用该钩子；RATE_LIMIT 退避未做 |
 
 ### 阶段四：工程化打磨

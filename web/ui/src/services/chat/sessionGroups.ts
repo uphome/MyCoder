@@ -7,8 +7,8 @@ const DAY = 86_400_000
 const startOfDay = (time: number) => new Date(time).setHours(0, 0, 0, 0)
 
 /** 分组：今天 / 昨天 / 7 天内 / 30 天内 / 按月 */
-export const groupSessions = (sessions: SessionSummary[], now: number, t = translate) => {
-  const groups: { key: string; label: string; sessions: SessionSummary[] }[] = []
+export const groupSessions = <T extends SessionSummary>(sessions: T[], now: number, t = translate) => {
+  const groups: { key: string; label: string; sessions: T[] }[] = []
   for (const session of sessions) {
     const diff = Math.floor((now - startOfDay(session.updatedAt)) / DAY)
     const key =

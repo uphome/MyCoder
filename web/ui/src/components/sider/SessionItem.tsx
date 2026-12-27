@@ -2,24 +2,28 @@ import clsx from 'clsx'
 import { memo, useState } from 'react'
 import { useTranslate } from '../../i18n/index.js'
 import { IconEditOutline16, IconEllipsisOutline16, IconTrashOutline16 } from '../base/icons.js'
-import { renameSession, selectSession } from '../../services/chat/store.js'
-import type { SessionSummary } from '../../services/chat/types.js'
+import { renameSession, selectSession, sessionActivity, useChatStore } from '../../services/chat/store.js'
+import type { ChatSummary } from '../../services/api/mycoder.js'
 import { IconButton } from '../base/IconButton.js'
 import { Menu } from '../base/Menu.js'
 import { closeMobileSider } from './mobileSiderState.js'
+import { activityLabels, isBusyActivity } from './sessionActivity.js'
 import styles from './SessionItem.module.css'
+import sidebar from './Sider.module.css'
 
 export const SessionItem = memo(function SessionItem({
   session,
   active,
   onDelete,
 }: {
-  session: SessionSummary
+  session: ChatSummary
   active: boolean
   onDelete: () => void
 }) {
   const t = useTranslate()
   const [editing, setEditing] = useState(false)
+  const activity = useChatStore((state) => sessionActivity(state, session.id))
+  const busy = isBusyActivity(activity)
   const displayTitle = session.title || t('untitledChat')
 
   if (editing) {
@@ -48,15 +52,29 @@ export const SessionItem = memo(function SessionItem({
   }
 
   return (
-    <div
-      className={clsx(styles.item, active && styles.active)}
-      onClick={() => {
-        selectSession(session.id)
-        closeMobileSider()
-      }}
-    >
-      <div className={styles.title}>{displayTitle}</div>
-      <div className={styles.action} onClick={(event) => event.stopPropagation()}>
+    <div className={clsx(styles.item, active && styles.active)}>
+      <button
+        type="button"
+        className={styles.select}
+        aria-current={active || undefined}
+        title={displayTitle + '\n' + session.workspace}
+        onClick={() => {
+          selectSession(session.id)
+          closeMobileSider()
+        }}
+        onDoubleClick={() => setEditing(true)}
+      >
+        <span className={styles.title}>
+          {session.workspaceOk === false ? t('workspaceLost') + ' · ' : ''}{displayTitle}
+        </span>
+        {activity && (
+          <span className={styles.activity} role="status">
+            <span className={sidebar.activityDot} data-activity={activity} aria-hidden />
+            {t(activityLabels[activity])}
+          </span>
+        )}
+      </button>
+      <div className={styles.action}>
         <Menu
           options={[
             {
@@ -72,7 +90,7 @@ export const SessionItem = memo(function SessionItem({
               danger: true,
               onSelect: onDelete,
             },
-          ]}
+          ].filter((option) => !busy || option.key !== 'delete')}
         >
           {({ toggle }) => (
             <IconButton icon={<IconEllipsisOutline16 />} aria-label={t('more')} onClick={toggle} />

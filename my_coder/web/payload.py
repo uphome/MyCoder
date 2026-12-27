@@ -14,12 +14,7 @@ from __future__ import annotations
 
 from typing import cast
 
-from ..app.compaction import (
-    SUMMARY_OPEN_TAG,
-    cache_hit_rate,
-    estimate_context_tokens,
-    session_token_totals,
-)
+from ..app.compaction import cache_hit_rate, estimate_context_tokens, session_token_totals
 from ..app.constants import MODEL_CONTEXT_WINDOW
 from ..state.session import Session
 from ..values.messages import SessionEvent
@@ -121,6 +116,11 @@ def reasoning_by_assistant_seq(session) -> dict[int, str]:
     return out
 
 
+def _checkpoint_payload(event: SessionEvent) -> dict:
+    """实时与重放共用同一个压缩点，判据是日志中的替换操作，用户可以自由引用摘要标签。"""
+    return {'seq': event.seq, 'hidden': event.shadowed, 'text': first_text_of(event.data)}
+
+
 def history_payloads(session) -> list[dict]:
     """会话历史消息载荷（页面加载/刷新用），user 消息附带其回合归属。
 
@@ -146,13 +146,8 @@ def history_payloads(session) -> list[dict]:
         else:
             message = event.data
         payload = message_to_payload(message)
-        if event.surface_op == 'replace':
-            # 压缩 checkpoint（**结构性判据**：只有压缩会写带 replace 的 user/message）。
-            # 渲染仍由 message_to_payload 决定（它认摘要标记 ⇒ role='checkpoint'），
-            # 这里只补两件历史才需要的东西：它在日志里的位置，以及它遮蔽了哪一段
-            # ——后者就是"模型现在看不到什么"的边界，卡片要把它说出来。
-            payload['seq'] = seq
-            payload['hidden'] = event.shadowed
+        if event.type == 'user/message' and event.surface_op == 'replace':
+            payload.update(role='checkpoint', **_checkpoint_payload(event))
         elif payload['role'] == 'user':
             if seq in turns:
                 payload['turn'] = turns[seq]
@@ -249,6 +244,9 @@ def event_to_payload(event, session: Session | None = None, agent=None) -> dict 
     """
     if event.type == 'turn/start':
         return {'type': 'turn_start', 'turn': int(event.data['turn'])}
+    if event.type == 'session/title':
+        # 首条消息的自动标题与手动改名都走日志事件，当前会话可以立即刷新侧栏。
+        return {'type': 'session_title', 'title': event.data['title']}
     if event.type == 'request/header':
         # 请求边界帧（issue #4 ③）：同一步内工具循环会有多次模型请求，前端
         # 据此在节点内开新的"请求块"（关闭上一个 assistant 节点再建新的），
@@ -258,6 +256,9 @@ def event_to_payload(event, session: Session | None = None, agent=None) -> dict 
         return {'type': 'request_start',
                 'turn': int(data.get('turn', 0)),
                 'step': int(data.get('step', 0))}
+    if event.type == 'user/message' and event.surface_op == 'replace':
+        # 自动压缩与回合共用一条流，用户无需刷新就能看到模型上下文发生了变化。
+        return {'type': 'checkpoint', **_checkpoint_payload(event)}
     if event.type == 'user/message' and event.surface_op == 'append':
         # 真人发言帧（surface replace 的 checkpoint 除外——它独立成卡）。
         # 文本取第一条 text block；纯工具结果的 user 消息没有 text，不发帧
@@ -308,11 +309,15 @@ def event_to_payload(event, session: Session | None = None, agent=None) -> dict 
     if event.type == 'turn/end':
         # 回合结束附带上下文占用（圆环数据）：真实 usage 估算 / 1M 窗口。
         # 用事件所属会话的占用（并发隔离：不要读全局焦点会话的）
-        return {
+        payload = {
             'type': 'turn_end',
             'reason': event.data['reason'],
             'context': context_payload(session),
         }
+        # 模型请求失败时，透传本轮已经记录的错误，避免界面把断流当作空回复。
+        if event.data['reason'] == 'error' and event.data.get('message'):
+            payload['message'] = event.data['message']
+        return payload
     return None
 
 
@@ -336,10 +341,6 @@ def message_to_payload(message) -> dict:
     text = '\n'.join(texts)
     if role == 'user' and not texts and tool_results:
         role = 'tool_result'  # 纯工具结果消息：并入当前工具活动块
-    elif role == 'user' and SUMMARY_OPEN_TAG in text:
-        # 压缩 checkpoint（replace 顶替旧回合的 user/message）：不是真人发言，
-        # 前端渲染成可折叠的"上下文已压缩"卡片而非用户气泡
-        role = 'checkpoint'
     return {
         'role': role,
         'text': text,

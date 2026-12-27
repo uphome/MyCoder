@@ -4,13 +4,13 @@
 
 **Python 实现的本地编码 agent 框架** —— 日志是唯一事实源，模型看到的每一条消息都能从日志重建。
 
-*把 agent 框架本身讲清楚的实现：六层架构（values → capability → state → runtime → app → web）+ 真实工具集 + 零构建 Web UI。*
+*把 agent 框架本身讲清楚的实现：六层架构（values → capability → state → runtime → app → web）+ 真实工具集 + DeepSeek 开源 chat-demo Web UI。*
 
 `日志是唯一事实源` · `模型可见 ⟺ 可重建` · `被动状态机 + Inbox` · `决策走钩子`
 
 ![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-4d6bfe)
-![web](https://img.shields.io/badge/Web%20UI-%E9%9B%B6%E6%9E%84%E5%BB%BA%20%C2%B7%20%E5%8D%95%E6%96%87%E4%BB%B6-39c5cf)
+![web](https://img.shields.io/badge/Web%20UI-DeepSeek%20chat--demo%20fork-39c5cf)
 
 </div>
 
@@ -20,7 +20,9 @@
 
 **它不是又一个 agent 应用**，而是**把 agent 框架本身讲清楚**：分层与不变式都由测试守着，
 每个机制都写下了它的取舍理由（完整清单见 [docs/architecture.md](docs/architecture.md)）。
-前端是**单个零构建的 HTML 文件**，配套一份覆盖各机制的测试套件。
+前端复用了 DeepSeek 开源的 `chat-demo` 视觉层，源码在 `web/ui/`，构建产物随仓库提交，
+运行时由 FastAPI 直接托管，不需要 Node。原来的单文件页面保留在 `/legacy`，方便对照。
+早期保存在浏览器里的聊天记录可从新版设置页导出。
 
 它不是玩具：模型真能在这个仓库里读文件、搜代码、改代码、跑 `pytest`、联网查资料，
 并且**每次对话只被允许读写你指定的那个目录**。
@@ -40,8 +42,8 @@ $ my-coder --fake --workspace . "read README.md and summarize"
   (…共 N 字符 / M 行)
 ── step 1.2 ──
 [req 2 fake-model]
-[思考] README 已经读完，核心是四层架构，现在整理成简短总结。
-README 讲的是这个项目的四层架构。任务完成。
+[思考] 读取步骤已结束，下面展示演示脚本的示例回答。
+MyCoder 采用六层架构，模型的记忆和界面上的对话都从会话日志重建。任务完成。
 ```
 
 `--fake` 是脚本化的假模型：**不联网、不需要 API key**，用来把整条链路（请求 → 工具调用 →
@@ -61,26 +63,29 @@ README 讲的是这个项目的四层架构。任务完成。
 ## 30 秒上手
 
 ```sh
-# ① 环境与安装（Python ≥ 3.11）
-python -m venv .venv && . .venv/bin/activate     # Windows: .venv\Scripts\activate
-pip install -e ".[dev]"                          # 装上依赖，并得到 my-coder / my-coder-web 命令
+# ① 安装到项目约定的 conda 环境（Python ≥ 3.11）
+conda run -n agent-demo python -m pip install -e ".[dev]"
 
-# ② 离线跑一遍（脚本化假模型，不需要 key）
-my-coder --fake --workspace . "read README.md and summarize"
+# ② 离线跑一遍（脚本化假模型，不需要 API key）
+conda run --no-capture-output -n agent-demo python -m my_coder.cli \
+  --workspace . --fake "read README.md and summarize"
 
-# ③ 接真实模型（DeepSeek 官方 API，OpenAI 兼容）
-#    Windows PowerShell: $env:DEEPSEEK_API_KEY = "sk-..."
-export DEEPSEEK_API_KEY=sk-...
-my-coder --workspace . "给这个仓库补一个测试并跑通"
-
-# ④ 浏览器版（默认 http://127.0.0.1:8000；--workspace 是新对话的默认工作区）
-my-coder-web --workspace . --fake
+# ③ 启动新版 Web UI（默认 http://127.0.0.1:8000/ui/）
+conda run --no-capture-output -n agent-demo python -m my_coder.web \
+  --workspace . --fake
 ```
 
-> `--workspace` **必填**：它是工具唯一的读写边界，由你显式声明。
-> 不带任务参数启动 CLI 会进入 REPL（多轮对话，`/exit` 退出，`--resume` 续上上次）。
-> Windows 控制台是 GBK，前面加 `--no-capture-output`（用 conda 时）可避免中文乱码；
-> 本仓库的开发环境是 conda，具体环境名与等价命令见 `AGENTS.md`。
+真实模型使用 DeepSeek 官方 API。先在 PowerShell 设置密钥，再去掉 `--fake`：
+
+```powershell
+$env:DEEPSEEK_API_KEY = "sk-..."
+conda run --no-capture-output -n agent-demo python -m my_coder.cli `
+  --workspace . "给这个仓库补一个测试并跑通"
+```
+
+`--workspace` 是工具唯一的读写边界，由你显式声明。CLI 不带任务参数时会进入 REPL，
+支持多轮对话、`/compact` 和 `/exit`；恢复已有日志使用启动参数 `--resume`。Windows 控制台是 GBK，使用 `--no-capture-output`
+可以避免 conda 转发输出时的中文乱码。仓库的完整命令约定见 `AGENTS.md`。
 
 ---
 
@@ -107,11 +112,29 @@ my-coder-web --workspace . --fake
 
 **CLI** 渲染成终端，**Web** 渲染成 DOM——UI 只是日志的投影，框架代码一行不改。
 
+Web 默认入口是 `/ui/`。它复用了 `deepseek-ai/chat-demo` 的组件、主题、Markdown 和多语言能力，
+再接入 MyCoder 自己的会话、SSE、审批、队列、todo 和压缩接口。浏览器端不保存第二份会话事实，
+刷新或切换会话都从后端日志投影恢复。
+
 Web 端：流式输出 + 可折叠思维链 + 工具卡片 · 多会话管理（新建/切换/删除/双击改名，
 首条消息后自动起名）· 批准按钮 · **每对话一个工作区**（创建时定下、写进日志、不可变）·
 常驻 todo dock · **运行中插队**（`steer`）· 待处理消息分区（排队进队列区，插队画在消息流尾部）·
 输入框旁的**上下文占用圆环**（占用 %、全会话 token、缓存命中率、手动压缩按钮）·
 两会话并行互不干扰（按 seat 隔离）。常驻会话上限 3（`--max-open-seats` 可调）：超限时按 LRU 释放**空闲**会话，正在跑的不释放；被释放的会话会提示"已释放、点开重开"。
+新版 `/ui/` 还会在侧栏显示其他标签页的运行、审批和压缩状态；同一会话仍只允许一条活动流，运行中输入会进入该会话的插队队列。旧 `/legacy` 页面保留原来的单流体验。
+
+### 同时运行多个会话
+
+新版 `/ui/` 允许多个不同会话同时执行。每个会话都有独立的 Seat、Agent、Inbox、审批状态、
+SSE 流和工作区日志。打开两个标签页后分别创建会话并发送任务即可并行运行，停止其中一个会话
+不会取消另一个会话。侧栏会显示其他标签页的运行、审批和压缩状态，后台完成或失败也会留下未读提示。
+
+同一个会话只允许一条活动流。运行中再次输入会进入该会话的 `steer` 队列，重复打开同一会话的
+并发请求会收到 409，避免两条模型流同时写入同一份日志。`--max-open-seats` 默认是 3，
+只会释放空闲会话，正在运行的会话不会被 LRU 回收。旧 `/legacy` 页面用于兼容和对照，保留单流行为。
+
+每个会话创建后工作区不可变，工作区选择会写入日志。`.sessions/<id>.jsonl` 是会话事实源，
+浏览器刷新或切换会话时会从后端日志重新投影，不依赖浏览器保存一份聊天副本。
 
 ### 长会话不会撑爆
 
@@ -182,12 +205,14 @@ Web 端默认只绑 `127.0.0.1` 且不校验来源——**不要**把它暴露�
 ## 开发
 
 ```sh
-python -m ruff check my_coder tests   # 风格
-python -m mypy my_coder               # 类型
-python -m pytest                      # 299 个测试（3 条平台相关会 skip）
+conda run -n agent-demo python -m ruff check my_coder tests eval
+conda run -n agent-demo python -m mypy my_coder
+conda run -n agent-demo python -m pytest  # 324 个测试（4 条平台相关会 skip）
 ```
 
-三绿才提交。测试按关注点分文件（跨文件 helper 在 `conftest.py`）——其中 `test_architecture.py` 把**依赖方向钉成包结构**：下层 `import` 上层当场红。
+前端改动还要在 `web/ui/` 运行 `pnpm test && pnpm type && pnpm lint && pnpm build`。
+三绿才提交。测试按关注点分文件（跨文件 helper 在 `conftest.py`）——其中 `test_architecture.py`
+把**依赖方向钉成包结构**：下层 `import` 上层当场红。
 
 ## License
 

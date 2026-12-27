@@ -12,14 +12,15 @@ declare const styles: {
   readonly "textarea": string;
   readonly "mirror": string;
   readonly "functionRow": string;
+  readonly "remote": string;
   readonly "toggles": string;
-  readonly "collapsedToggles": string;
-  readonly "toggleLabel": string;
-  readonly "toggle": string;
-  readonly "selected": string;
+  readonly "workspace": string;
+  readonly "mode": string;
+  readonly "path": string;
+  readonly "pathInput": string;
+  readonly "hint": string;
   readonly "right": string;
   readonly "sendButton": string;
   readonly "disabled": string;
 };
 export = styles;
-

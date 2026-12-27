@@ -89,6 +89,7 @@ class Agent:
         self._last_turn = self._restore_last_turn()
         self._wake_requested = False
         self._driver: asyncio.Task | None = None
+        self._driver_started = False
         self.inbox = Inbox(session, notifications=_Notifications(self))
 
     def _restore_last_turn(self) -> int:
@@ -187,6 +188,7 @@ class Agent:
             return
         self._wake_requested = False
         self.phase = 'running'
+        self._driver_started = False
         self._driver = asyncio.ensure_future(self._kick())
 
     def cancel(self, keep_inbox: bool = False) -> None:
@@ -199,6 +201,16 @@ class Agent:
             self._wake_requested = False
         if self._driver is not None and not self._driver.done():
             self._driver.cancel()
+            # 首次调度前取消，协程根本不会进入 _kick 的 try/finally。同步归还状态，
+            # 否则这一席会永久显示 running，后来入队的消息也再没人认领。
+            if not self._driver_started:
+                self._finish_driver()
+
+    def _finish_driver(self) -> None:
+        """无论是否进入过回合，结束时都要交还驱动权并检查新输入。"""
+        self.phase = 'idle'
+        if self._wake_requested and self.inbox.has_pending:
+            self._wake()
 
     async def when_idle(self) -> None:
         """等待当前活动收敛。do/while 语义：期间新起的活动会继续等。
@@ -231,6 +243,7 @@ class Agent:
           这里 log 后吞掉——错误不逃逸到调用者，但日志里有完整记录
         - finally 里回 idle 并补拉：干活期间被拍过且有货，自己再拉起
         """
+        self._driver_started = True
         try:
             while await run_turn(self):
                 pass
@@ -239,6 +252,4 @@ class Agent:
         except Exception as error:  # noqa: BLE001 - driver 边界吞掉已报告的错误
             log.exception('agent %s: driver error: %s', self.id, error)
         finally:
-            self.phase = 'idle'
-            if self._wake_requested and self.inbox.has_pending:
-                self._wake()
+            self._finish_driver()

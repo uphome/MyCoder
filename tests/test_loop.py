@@ -192,6 +192,19 @@ async def test_a_cancelled_request_leaves_an_attempt_with_the_partial_text():
     assert agent.status == 'idle'
 
 
+async def test_cancel_before_driver_starts_allows_immediate_resubmission():
+    """停止可能早于首次调度。旧任务还没收完时再发，只有新输入应该进入回合。"""
+    agent, session = make_agent([{'text': '完成', 'finish_reason': 'stop'}])
+    agent.followup('放弃')
+    agent.cancel()
+    assert agent.status == 'idle' and not agent.inbox.has_pending
+    agent.followup('重发')
+    await asyncio.wait_for(agent.when_idle(), timeout=2)
+    assert agent.status == 'idle'
+    assert agent.last_turn == 1
+    assert [m.content[0].text for m in session.derive_messages()] == ['重发', '完成']
+
+
 async def test_cancel_during_pre_step_leaves_the_message_in_the_queue():
     """取消打在 pre_step 里：消息**留在队列**，不静默消失（P1-2 取消原子性）。
 

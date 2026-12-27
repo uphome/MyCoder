@@ -59,13 +59,25 @@ async def _run_command(command: str, cwd: Path) -> tuple[int, str]:
     - shell 语义由 `pick_shell()` 决定（优先真 bash），stdout/stderr 合并成顺序流
     - 取消（超时或用户 cancel）时 kill 掉子进程再传播：卡死的命令不能泄漏在后台
     """
-    proc = await asyncio.create_subprocess_exec(
-        *_SHELL_ARGV,
-        command,
-        cwd=str(cwd),
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.STDOUT,
-    )
+    if SHELL_NAME == 'cmd.exe':
+        # `create_subprocess_exec('cmd.exe', '/c', command)` 会在 Windows 的
+        # 参数重组阶段再剥一次引号，`python -c "..."` 会变成 `python -c
+        # "import`，导致所有带引号的命令失败。shell 版本让 cmd 按原始命令串
+        # 解析，保留用户命令本身的引号语义。真 bash 仍走 exec，避免额外一层 shell。
+        proc = await asyncio.create_subprocess_shell(
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    else:
+        proc = await asyncio.create_subprocess_exec(
+            *_SHELL_ARGV,
+            command,
+            cwd=str(cwd),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
     try:
         raw, _ = await proc.communicate()
     except asyncio.CancelledError:

@@ -5,9 +5,14 @@
 """
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 
+from my_coder.app.factory import build_agent
 from my_coder.app.ui import render_event
+from my_coder.capability.hooks import Hooks
+from my_coder.state.session import Session
 from my_coder.values.messages import (
     StreamFrame,
     TextBlock,
@@ -37,12 +42,13 @@ def test_cli_repl_runs_multiple_turns(tmp_path):
         cwd=Path(__file__).resolve().parent.parent,  # 仓库根（my_coder 可导入）
     )
     out, err = proc.communicate(
-        input='第一轮：读 README\n第二轮：列文件\n/exit\n'.encode(),
+        input='第一轮：读 README\n/compact\n第二轮：列文件\n/exit\n'.encode(),
         timeout=60,
     )
     assert proc.returncode == 0, f'REPL exit {proc.returncode}\n{err.decode(errors="replace")}'
     # 提示符出现多次 = 多轮
-    assert out.decode(errors='replace').count('agent> ') >= 3   # 两轮 + 首提示 + 结尾
+    assert out.decode(errors='replace').count('agent> ') >= 4
+    assert '不支持手动压缩' in out.decode(errors='replace')
 
     # 会话日志落盘：两个回合、两条 user 消息
     log = (sessions_dir / 'repl-test.jsonl')
@@ -59,6 +65,53 @@ def test_cli_repl_runs_multiple_turns(tmp_path):
             if getattr(block, 'type', '') == 'text':
                 texts.append(block.text)
     assert '第一轮：读 README' in texts and '第二轮：列文件' in texts
+    # 仅检查用户输入会漏掉脚本耗尽：第二轮依然能 completed，屏幕上却没有回答。
+    assert _demo_reply_turns(events) == [1, 2]
+    assert [e.data['call_id'] for e in events if e.type == 'tool/call'] == ['call-1', 'call-2']
+
+
+def _demo_reply_turns(events):
+    return [e.data['turn'] for e in events if e.type == 'assistant/message'
+            and any(isinstance(block, TextBlock) and block.text for block in e.data['message'].content)]
+
+
+async def test_fake_demo_resets_after_cancel_and_uses_replayed_turn_numbers(tmp_path):
+    """第一轮读完文件、还没回答时取消。第二轮应重读文件，重放后的第三轮也应该完整。"""
+    (tmp_path / 'README.md').write_text('离线演示', encoding='utf-8')
+    path = tmp_path / 'demo.jsonl'
+    args = SimpleNamespace(fake=True, workspace=tmp_path, hide_reasoning=False)
+    session = Session('demo')
+    session.bind_store(path)
+    between_steps = asyncio.Event()
+
+    async def pause_before_answer(ctx, default):
+        if (ctx.turn, ctx.step) == (1, 2):
+            between_steps.set()
+            await asyncio.Future()
+        return await default()
+
+    hooks = Hooks()
+    hooks.pre_step = pause_before_answer
+    agent = build_agent(session, args, _render_state(), hooks=hooks, recall=False)
+    async with asyncio.timeout(5):
+        agent.followup('第一次')
+        await between_steps.wait()
+        agent.cancel()
+        await agent.when_idle()
+        agent.followup('取消后重新开始')
+        await agent.when_idle()
+        replay = Session.from_path(path)
+        replay.bind_store(path)
+        resumed = build_agent(replay, args, _render_state(), recall=False)
+        resumed.followup('恢复后继续')
+        await resumed.when_idle()
+
+    events = list(load_events(path))
+    ends = [e.data['reason'] for e in events if e.type == 'turn/end']
+    assert ends == ['aborted', 'completed', 'completed']
+    calls = [e.data['call_id'] for e in events if e.type == 'tool/call']
+    assert calls == ['call-1', 'call-2', 'call-3']
+    assert _demo_reply_turns(events) == [2, 3]
 
 
 # ---- 渲染器的确定性单测（issue：--resume 重放看不到助手正文）----

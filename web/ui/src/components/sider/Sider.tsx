@@ -4,7 +4,7 @@ import { useTranslate } from '../../i18n/index.js'
 import { IconPanelLeftOutline16, IconSettingsOutline16, NewChatIcon } from '../base/icons.js'
 import { setSiderCollapsed } from '../../services/settings.js'
 import { groupSessions } from '../../services/chat/sessionGroups.js'
-import { newChat, removeSession, useChatStore } from '../../services/chat/store.js'
+import { newChat, removeSession, sessionActivity, useChatStore } from '../../services/chat/store.js'
 import type { SessionSummary } from '../../services/chat/types.js'
 import { Button } from '../base/Button.js'
 import { IconButton } from '../base/IconButton.js'
@@ -13,6 +13,7 @@ import { showToast } from '../base/toastState.js'
 import { openSettings } from '../settings/settingsDialogState.js'
 import { closeMobileSider, useMobileSider } from './mobileSiderState.js'
 import { SessionItem } from './SessionItem.js'
+import { isBusyActivity } from './sessionActivity.js'
 import styles from './Sider.module.css'
 
 /** 展开的侧边栏：名称与收起按钮、开启新对话、按时间分组的会话列表、底部设置；移动端放在抽屉里，收起按钮关闭抽屉 */
@@ -24,6 +25,11 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
   const groups = useMemo(() => groupSessions(sessions, now, t), [sessions, now, t])
   const [deleting, setDeleting] = useState<SessionSummary | null>(null)
   const [deletePending, setDeletePending] = useState(false)
+  const activeBusy = useChatStore((state) =>
+    state.activeId !== null && isBusyActivity(sessionActivity(state, state.activeId)))
+  // 确认框打开后，另一个页面仍可能启动这个会话。
+  const deleteBusy = useChatStore((state) =>
+    deleting !== null && isBusyActivity(sessionActivity(state, deleting.id)))
 
   useEffect(() => {
     let timer: ReturnType<typeof setTimeout>
@@ -64,6 +70,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
       <button
         type="button"
         className={styles.newChat}
+        title={activeBusy ? t('sessionParallelHint') : undefined}
         onClick={() => {
           newChat()
           closeMobileSider()
@@ -72,7 +79,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
         <span className={styles.newChatIcon}>
           <NewChatIcon />
         </span>
-        {t('newChat')}
+        {t(activeBusy ? 'sessionParallel' : 'newChat')}
       </button>
       <div className={styles.listWrap}>
         <div className={styles.list}>
@@ -102,6 +109,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
       {deleting ? (
         <Modal
           title={t('deleteSessionModalContentTitle')}
+          mainClassName={styles.deleteDescription}
           onClose={() => {
             if (!deletePending) {
               setDeleting(null)
@@ -109,12 +117,17 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
           }}
           footer={
             <>
-              <Button variant="outlined" disabled={deletePending} onClick={() => setDeleting(null)}>
+              <Button
+                variant="outlined"
+                autoFocus
+                disabled={deletePending}
+                onClick={() => setDeleting(null)}
+              >
                 {t('cancel')}
               </Button>
               <Button
                 variant="danger"
-                disabled={deletePending}
+                disabled={deletePending || deleteBusy}
                 onClick={async () => {
                   setDeletePending(true)
                   try {
@@ -133,7 +146,7 @@ export const Sider = ({ mobile = false }: { mobile?: boolean }) => {
             </>
           }
         >
-          {t('deleteSessionWithFilesDescription')}
+          {deleteBusy ? t('sessionBusyDelete') : t('deleteSessionDescription', { title: deleting.title || t('untitledChat') })}
         </Modal>
       ) : null}
     </div>

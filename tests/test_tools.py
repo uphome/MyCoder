@@ -201,6 +201,28 @@ async def test_glob_recursive_and_skip_hidden(tmp_path):
     assert out.content.splitlines() == ['a.py', 'tests/test_a.py']
     assert '.hidden' not in out.content
 
+    # `**` 与 `目录/**` 在 Python 3.11 的 pathlib 里会先只返回目录本身，
+    # 工具语义要求它们仍然展开到文件，避免同一模式跨 Python 版本漏结果。
+    all_files = await registry.execute('glob', {'pattern': '**', 'path': str(tmp_path)}, None)
+    assert all_files.content.splitlines() == ['a.py', 'tests/test_a.py', 'tests/test_b.txt']
+    under_tests = await registry.execute(
+        'glob', {'pattern': 'tests/**', 'path': str(tmp_path)}, None)
+    assert under_tests.content.splitlines() == ['tests/test_a.py', 'tests/test_b.txt']
+    nested = tests / 'nested'
+    nested.mkdir()
+    (nested / 'test_c.py').write_text('x\n', encoding='utf-8')
+    nested_tests = await registry.execute(
+        'glob', {'pattern': 'tests/**', 'path': str(tmp_path)}, None)
+    assert nested_tests.content.splitlines() == [
+        'tests/nested/test_c.py', 'tests/test_a.py', 'tests/test_b.txt']
+    # 只有显式修改 path 才改变返回路径的起点。匹配前缀不能绕过隐藏目录过滤和工作区边界。
+    by_root = await registry.execute('glob', {'pattern': '**', 'path': 'tests'}, None)
+    assert by_root.content.splitlines() == ['nested/test_c.py', 'test_a.py', 'test_b.txt']
+    hidden_tree = await registry.execute('glob', {'pattern': '.hidden/**'}, None)
+    assert hidden_tree.content == '(no paths match)'
+    for pattern in ('../**', f'{tmp_path.parent.as_posix()}/**'):
+        assert (await registry.execute('glob', {'pattern': pattern}, None)).is_error
+
     no_match = await registry.execute('glob', {'pattern': '**/*.rs', 'path': str(tmp_path)}, None)
     assert no_match.content == '(no paths match)'
 
@@ -453,6 +475,42 @@ async def test_bash_cwd_and_truncation(tmp_path):
     assert big.content.startswith('x' * 100)
     assert 'truncated at 8000 chars' in big.content
     assert 'redirect to a file' in big.content
+
+
+@pytest.mark.asyncio
+async def test_cmd_fallback_keeps_quoted_command_intact(monkeypatch, tmp_path):
+    """cmd 回退必须把原始命令串交给 shell，不能在 exec 参数重组时剥掉引号。"""
+    from my_coder.tools import shell as shell_module
+
+    calls = []
+
+    class FakeProcess:
+        returncode = 0
+
+        async def communicate(self):
+            return b'ok\r\n', None
+
+        async def wait(self):
+            return 0
+
+    async def fake_shell(command, **kwargs):
+        calls.append(('shell', command, kwargs))
+        return FakeProcess()
+
+    async def fake_exec(*args, **kwargs):
+        calls.append(('exec', args, kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(shell_module, 'SHELL_NAME', 'cmd.exe')
+    monkeypatch.setattr(shell_module.asyncio, 'create_subprocess_shell', fake_shell)
+    monkeypatch.setattr(shell_module.asyncio, 'create_subprocess_exec', fake_exec)
+    command = 'python -c "print(\'quoted value\')"'
+    code, output = await shell_module._run_command(command, tmp_path)
+
+    assert (code, output) == (0, 'ok\r\n')
+    assert calls and calls[0][0] == 'shell'
+    assert calls[0][1] == command
+    assert not [call for call in calls if call[0] == 'exec']
 
 
 @pytest.mark.asyncio

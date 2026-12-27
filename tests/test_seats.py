@@ -8,11 +8,18 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from contextlib import aclosing
 from types import SimpleNamespace
+
+import httpx
+from fastapi import Request
 
 import my_coder.web.sessions as web_sessions
 from my_coder import web
+from my_coder.capability.llm import FakeLlm
 from my_coder.web import state as web_state
+from my_coder.web.app import chat
 from my_coder.web.sessions import MAX_OPEN_SEATS, open_session_seat
 from my_coder.web.state import Seat
 
@@ -198,3 +205,81 @@ def test_reusing_a_seat_clears_stale_evicted(tmp_path):
     again = open_session_seat('new', allow_missing=True)     # 复用
     assert again is fresh
     assert again.evicted == [], f'复用后仍带着过时的 evicted：{again.evicted}'
+
+
+async def test_simultaneous_chat_streams_isolate_approval_and_stop(tmp_path):
+    """让两个真实回合同时等审批，再断开甲、批准乙，验证焦点切换不改变审批归属。"""
+    _init(tmp_path)
+    seats = {}
+    for sid in ('a', 'b'):
+        workspace = tmp_path / sid
+        workspace.mkdir()
+        seat = open_session_seat(sid, allow_missing=True, workspace=workspace)
+        seat.agent.llm = FakeLlm([
+            {'finish_reason': 'tool_calls', 'tool_calls': [{
+                'id': 'write', 'name': 'write_file',
+                'arguments': json.dumps({'file_path': 'proof.txt', 'content': sid}),
+            }]},
+            {'text': f'完成 {sid}'},
+        ])
+        seats[sid] = seat
+
+    async def open_stream(sid):
+        # ASGITransport 会攒齐响应才交给客户端。直接消费路由的流，才能在审批时精确断开。
+        async def receive():
+            body = json.dumps({'sid': sid, 'message': f'任务 {sid}'}).encode()
+            return {'type': 'http.request', 'body': body}
+
+        return (await chat(Request({'type': 'http'}, receive=receive))).body_iterator
+
+    async def read_approval(stream):
+        async for frame in stream:
+            payload = json.loads(frame.removeprefix('data: '))
+            if payload['type'] == 'approval_request':
+                return payload
+        raise AssertionError('没有等到审批，流就结束了')
+
+    transport = httpx.ASGITransport(app=web.app)
+    async with asyncio.timeout(5), httpx.AsyncClient(transport=transport, base_url='http://test') as client:
+        async with aclosing(await open_stream('a')) as stream_a, aclosing(await open_stream('b')) as stream_b:
+            a, b = await asyncio.gather(read_approval(stream_a), read_approval(stream_b))
+            assert a['arguments']['content'] == 'a' and b['arguments']['content'] == 'b'
+            assert a['id'] != b['id']
+            assert all(seat.agent.status == 'running' for seat in seats.values())
+            assert (await client.post('/sessions/a/switch')).json()['activity'] == 'approval'
+            assert (await client.get('/sessions/activity')).json() == {'a': 'approval', 'b': 'approval'}
+            assert (await client.get('/history?sid=b')).json()['activity'] == 'approval'
+            assert web.state.current_sid == 'a'
+            duplicate = await client.post('/chat', json={'sid': 'a', 'message': '重复提交'})
+            assert duplicate.status_code == 409
+
+            await stream_a.aclose()
+            await seats['a'].agent.when_idle()
+            assert seats['a'].is_idle()
+            assert seats['b'].agent.status == 'running' and b['id'] in seats['b'].approvals
+            assert (await client.get('/sessions/activity')).json() == {'b': 'approval'}
+            stale = await client.post('/approval/respond', json={'id': a['id'], 'approved': True})
+            assert stale.status_code == 404
+            approved = await client.post('/approval/respond', json={'id': b['id'], 'approved': True})
+            assert approved.json()['sid'] == 'b'
+            frames = [json.loads(frame.removeprefix('data: ')) async for frame in stream_b]
+            assert frames[-1]['type'] == 'turn_end' and frames[-1]['reason'] == 'completed'
+            assert (await client.get('/sessions/activity')).json() == {}
+
+    assert seats['b'].is_idle()
+    assert [e.data['reason'] for e in seats['a'].session.events if e.type == 'turn/end'] == ['aborted']
+    assert not (tmp_path / 'a' / 'proof.txt').exists()
+    assert (tmp_path / 'b' / 'proof.txt').read_text(encoding='utf-8') == 'b'
+
+
+def test_activity_uses_only_live_seats_and_preserves_focus(tmp_path, monkeypatch):
+    """轮询运行状态不扫历史，不改变焦点或触碰审批内容。"""
+    _init(tmp_path)
+    seat = open_session_seat('compact', allow_missing=True)
+    assert web_sessions.try_begin_compaction('compact', seat)
+    try:
+        monkeypatch.setattr(web_state.seats['web'], 'queue', asyncio.Queue())
+        assert web_sessions.session_activity() == {'web': 'running', 'compact': 'compacting'}
+        assert web_state.current_sid == 'web'
+    finally:
+        web_sessions.end_compaction('compact')

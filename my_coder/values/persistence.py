@@ -190,6 +190,21 @@ def _first_text_of_message(line: str) -> str:
     return ''
 
 
+def _is_checkpoint_line(line: str, checkpoint_mark: str) -> bool:
+    """只解析疑似压缩点的用户行，避免把讨论摘要标签的真人发言从列表里抹掉。"""
+    if 'replace' not in line and checkpoint_mark not in line:
+        return False
+    try:
+        record = json.loads(line)
+    except ValueError:
+        return False
+    if not isinstance(record, dict):
+        return False
+    # 旧数据若缺少操作字段，保留调用方传入的标记判据。明确的 append 永远是真人消息。
+    op = record.get('surface_op')
+    return op == 'replace' or (op is None and checkpoint_mark in line)
+
+
 def scan_log(path: Path, *, checkpoint_mark: str = '') -> LogScan:
     """逐行扫一份会话日志，得到会话列表 / L0 目录要的计数（不做整包解析）。
 
@@ -197,14 +212,13 @@ def scan_log(path: Path, *, checkpoint_mark: str = '') -> LogScan:
 
     - `events`：**排除会话头**（文件级元数据，不是事件）；空行不算事件（JSONL 一行一事件）；
     - `user_messages`：`user/message` 里**排除 checkpoint**——压缩写的是
-      `surface_op='replace'` 的合成消息，正文含 `checkpoint_mark`；不排除的话目录里的
+      `surface_op='replace'` 的合成消息。若把它算成用户话，目录里的
       "用户话数"会和 L1 清单的行数对不上（"清单只收真人发言"是我们自己定的规则）；
     - `title` / `workspace`：**后者覆盖前者**，但空值不覆盖（一条空标题不该把已有标题抹掉）；
     - `workspace`：返回日志里的原始记录值（已 strip），空白表示"没记录过"；
     - `summary`：第一条真人 `user/message` 的正文前 60 字（列表的 fallback 摘要）。
 
-    `checkpoint_mark` 是 checkpoint 的标记串（空串 = 不排除任何用户话）：标记由压缩器
-    定义，`values` 不知道它，所以由调用方传进来。
+    传入 `checkpoint_mark` 启用压缩点过滤。只有缺少操作字段的旧日志才按该标记兜底。
     """
     events = user_messages = turns = compactions = 0
     title = title_source = workspace = summary = ''
@@ -220,7 +234,7 @@ def scan_log(path: Path, *, checkpoint_mark: str = '') -> LogScan:
             events += 1
             type_ = line_event_type(line)
             if type_ == 'user/message':
-                if checkpoint_mark and checkpoint_mark in line:
+                if checkpoint_mark and _is_checkpoint_line(line, checkpoint_mark):
                     continue
                 user_messages += 1
                 if not summary:

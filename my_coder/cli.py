@@ -83,6 +83,9 @@ async def run_repl(args) -> None:
         if text == '/exit':
             break
         if text == '/compact':
+            if args.fake:
+                print('[compact] 离线演示使用固定脚本，不支持手动压缩。')
+                continue
             from .app.compaction import run_compaction as do_compact
             ok = await do_compact(session, agent.llm, keep_turns=1,
                                   model=agent.options.get('model', ''))
