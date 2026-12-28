@@ -166,12 +166,12 @@ def build_jobs_status(session, *, limit: int = 3) -> str | None:
     判据：有 `tool/background/start`、但没有对应 `tool/background/result` ⇒ 还在跑。
     进程重启后由 `state/recovery.py` 补的 `killed` 收口 ⇒ 不会出现幽灵任务。
     """
-    started = [event for event in session.events
-               if event.type == 'tool/background/start' and isinstance(event.data, dict)]
+    started = [event for event in session.events_of_type('tool/background/start')
+               if isinstance(event.data, dict)]
     if not started:
         return None
-    done = {event.data.get('job_id') for event in session.events
-            if event.type == 'tool/background/result' and isinstance(event.data, dict)}
+    done = {event.data.get('job_id') for event in session.events_of_type('tool/background/result')
+            if isinstance(event.data, dict)}
     live = [event for event in started if event.data.get('job_id') not in done]
     if not live:
         return None

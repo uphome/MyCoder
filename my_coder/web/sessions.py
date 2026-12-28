@@ -36,7 +36,7 @@ from ..state.jobs import RUNNING, STOPPING
 from ..state.recovery import repair_dangling_tool_calls
 from ..state.session import Session
 from ..tools.todo import fold_todos
-from ..values.persistence import scan_log
+from ..values.persistence import LogVersion, scan_log
 from .payload import context_payload, history_payloads, queue_rows
 from .state import Seat, state
 
@@ -219,11 +219,7 @@ def _create_seat(sid: str, *, log_path: Path, create_only: bool,
     seat.last_used = time.monotonic()
     hooks = Hooks()
     hooks.approval = approval_for(seat)   # Web 版确认：弹本会话的批准/拒绝
-    seat.agent = build_agent(
-        session, seat.args,
-        {'reasoning_started': False, 'request_no': 0, 'tool_no': 0},
-        hooks=hooks,
-    )
+    seat.agent = build_agent(session, seat.args, None, hooks=hooks)
     # **建完 agent 才登记**：创建现在跑在线程池里，而事件循环仍在服务——先登记的话，
     # 别的请求会查到"已登记但 agent 还是 None"的席位（`/chat` 里那句 assert 会 500）。
     # 审批钩子闭包引用的是 `seat` 对象本身，不依赖注册；审批只会在回合开始后触发。
@@ -476,8 +472,9 @@ def scan_sessions() -> list[dict]:
     for path in sorted((state.sessions_dir or Path('.sessions')).glob('*.jsonl')):
         # 与召回共用扫描规则。按日志中的替换操作排除压缩点，标记只用于兼容旧记录。
         try:
-            scan = scan_log(path, checkpoint_mark=CHECKPOINT_MARK)
-            updated = path.stat().st_mtime
+            stat = path.stat()
+            scan = scan_log(path, checkpoint_mark=CHECKPOINT_MARK, version=LogVersion.of(stat))
+            updated = stat.st_mtime
         except FileNotFoundError:
             # 列目录与读日志之间，另一个标签页可能已经删掉了这条会话。
             continue

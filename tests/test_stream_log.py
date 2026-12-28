@@ -82,6 +82,9 @@ async def test_frames_are_not_persisted_but_summarized():
     assert data['reasoning_frames'] == 6
     assert data['text_chars'] == 6 and data['reasoning_chars'] == 6
     assert isinstance(data['ms'], int) and data['ms'] >= 0
+    assert 0 <= data['ttft_ms'] <= data['stream_ms']
+    assert 0 <= data['frame_work_ms'] <= data['stream_ms']
+    assert data['prepare_ms'] >= 0 and data['finalize_ms'] >= 0
 
 
 @pytest.mark.asyncio

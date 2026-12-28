@@ -84,6 +84,10 @@ class OpenAiCompatibleLlm:
                         continue
                     choices = frame.get('choices') or []
                     if not choices:
+                        # 有的兼容接口把用量单独放在最后一个空 choices 帧里。
+                        # 忽略它会让账本和压缩阈值判断都丢掉这次请求的真实测量。
+                        if isinstance(frame.get('usage'), dict) and frame['usage']:
+                            yield StreamChunk(usage=frame['usage'])
                         continue
                     delta = choices[0].get('delta') or {}
                     yield StreamChunk(

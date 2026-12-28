@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from array import array
 from bisect import bisect_left
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -66,9 +68,29 @@ class UnknownSessionEventError(Exception):
 
 
 def save_event(path: Path, event: SessionEvent) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open('a', encoding='utf-8') as handle:
-        handle.write(json.dumps(event_to_json(event), ensure_ascii=False) + '\n')
+    # 常态下父目录已经在写会话头时建好。只在确实缺目录时补建，避免每行都做一次 mkdir。
+    path = path.absolute()
+    line = json.dumps(event_to_json(event), ensure_ascii=False) + os.linesep
+    encoded = line.encode('utf-8')
+    cached = _indexed_logs.get(path)
+    if cached is not None and _try_version(path) != cached.version:
+        cached = None
+    try:
+        stream = path.open('ab')
+    except FileNotFoundError:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        stream = path.open('ab')
+    with stream:
+        stream.write(encoded)
+
+    # 只有另一个会话读过这份目录账才维护它。新增字节来自刚写的这一行，
+    # 身份或长度对不上就让下次读回到全扫，绝不猜测外部操作也只是追加。
+    if cached is not None:
+        after = _try_version(path)
+        if (after is not None and after.identity == cached.version.identity
+                and after.size == cached.version.size + len(encoded)):
+            scan = _scan_lines((line,), cached.checkpoint_mark, initial=cached.scan)
+            _indexed_logs[path] = _IndexedLog(after, cached.checkpoint_mark, scan)
 
 
 def save_header(path: Path, header: SessionHeader) -> None:
@@ -163,6 +185,38 @@ class LogScan:
     summary: str = ''
 
 
+@dataclass(frozen=True)
+class LogVersion:
+    """替换同大小、同 mtime 的文件也必须作废目录缓存，尤其是工作区归属。"""
+    identity: tuple[int, int]
+    ctime_ns: int
+    mtime_ns: int
+    size: int
+
+    @classmethod
+    def of(cls, stat: os.stat_result) -> LogVersion:
+        return cls((stat.st_dev, stat.st_ino), stat.st_ctime_ns, stat.st_mtime_ns, stat.st_size)
+
+
+def _try_version(path: Path) -> LogVersion | None:
+    """辅助缓存取不到版本时放弃推进，写日志本身的异常仍由调用方处理。"""
+    try:
+        return LogVersion.of(path.stat())
+    except OSError:
+        return None
+
+
+@dataclass(frozen=True)
+class _IndexedLog:
+    version: LogVersion
+    checkpoint_mark: str
+    scan: LogScan
+
+
+# 只缓存原始扫描结果，宿主默认工作区始终由应用层按本次查询补齐。
+_indexed_logs: dict[Path, _IndexedLog] = {}
+
+
 def _event_data(line: str) -> dict:
     """把一行解析出 `data`（坏行 / 形状不对一律空 dict——列表扫描不该整页报错）。"""
     try:
@@ -205,7 +259,7 @@ def _is_checkpoint_line(line: str, checkpoint_mark: str) -> bool:
     return op == 'replace' or (op is None and checkpoint_mark in line)
 
 
-def scan_log(path: Path, *, checkpoint_mark: str = '') -> LogScan:
+def scan_log(path: Path, *, checkpoint_mark: str = '', version: LogVersion | None = None) -> LogScan:
     """逐行扫一份会话日志，得到会话列表 / L0 目录要的计数（不做整包解析）。
 
     统计口径（**两个消费方共用这一份**，别再各写一份）：
@@ -220,37 +274,58 @@ def scan_log(path: Path, *, checkpoint_mark: str = '') -> LogScan:
 
     传入 `checkpoint_mark` 启用压缩点过滤。只有缺少操作字段的旧日志才按该标记兜底。
     """
-    events = user_messages = turns = compactions = 0
-    title = title_source = workspace = summary = ''
-    first = True
+    path = path.absolute()
+    if version is not None:
+        cached = _indexed_logs.get(path)
+        if cached and cached.version == version and cached.checkpoint_mark == checkpoint_mark:
+            return cached.scan
     with path.open(encoding='utf-8') as handle:
-        for line in handle:
-            if not line.strip():
+        scan = _scan_lines(handle, checkpoint_mark, require_complete=version is not None)
+    if version is not None:
+        if _try_version(path) != version:
+            raise OSError('扫描过程中会话日志已改变，暂不列入目录')
+        _indexed_logs[path] = _IndexedLog(version, checkpoint_mark, scan)
+    return scan
+
+
+def _scan_lines(lines: Iterable[str], checkpoint_mark: str, *,
+                initial: LogScan | None = None, require_complete: bool = False) -> LogScan:
+    """全扫和增量共享折叠规则。L0 不能把半截工作区记录当作旧会话默认归属。"""
+    first = initial is None
+    previous = initial or LogScan()
+    events, user_messages = previous.events, previous.user_messages
+    turns, compactions = previous.turns, previous.compactions
+    title, title_source = previous.title, previous.title_source
+    workspace, summary = previous.workspace, previous.summary
+    for line in lines:
+        if require_complete and not line.endswith('\n'):
+            raise OSError('会话日志末行尚未写完，暂不列入目录')
+        if not line.strip():
+            continue
+        if first:
+            first = False
+            if line_is_session_header(line):
                 continue
-            if first:
-                first = False
-                if line_is_session_header(line):
-                    continue
-            events += 1
-            type_ = line_event_type(line)
-            if type_ == 'user/message':
-                if checkpoint_mark and _is_checkpoint_line(line, checkpoint_mark):
-                    continue
-                user_messages += 1
-                if not summary:
-                    summary = _first_text_of_message(line)
-            elif type_ == 'turn/start':
-                turns += 1
-            elif type_ == 'compaction/start':
-                compactions += 1
-            elif type_ == 'session/title':
-                payload = _dict_payload(line)
-                title = str(payload.get('title') or '') or title
-                title_source = str(payload.get('source') or '') or title_source
-            elif type_ == 'session/workspace':
-                raw = str(_dict_payload(line).get('workspace') or '').strip()
-                if raw:
-                    workspace = raw
+        events += 1
+        type_ = line_event_type(line)
+        if type_ == 'user/message':
+            if checkpoint_mark and _is_checkpoint_line(line, checkpoint_mark):
+                continue
+            user_messages += 1
+            if not summary:
+                summary = _first_text_of_message(line)
+        elif type_ == 'turn/start':
+            turns += 1
+        elif type_ == 'compaction/start':
+            compactions += 1
+        elif type_ == 'session/title':
+            payload = _dict_payload(line)
+            title = str(payload.get('title') or '') or title
+            title_source = str(payload.get('source') or '') or title_source
+        elif type_ == 'session/workspace':
+            raw = str(_dict_payload(line).get('workspace') or '').strip()
+            if raw:
+                workspace = raw
     return LogScan(
         events=events, user_messages=user_messages, turns=turns, compactions=compactions,
         title=title, title_source=title_source, workspace=workspace, summary=summary,

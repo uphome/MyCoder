@@ -169,19 +169,7 @@ def last_prompt_usage(session: Session) -> dict | None:
     不能代表当前上下文（新消息追加后旧 usage 即过期）。
     返回 None 表示没有任何真实测量可用（如 fake 模式）。
     """
-    cached = getattr(session, 'last_prompt_usage', None)
-    if callable(cached):
-        return cached()
-    # 兼容只提供旧 Session 协议的测试替身。
-    for event in reversed(session.events):
-        if event.type != 'assistant/message':
-            continue
-        data = event.data if isinstance(event.data, dict) else {}
-        usage = data.get('usage')
-        if isinstance(usage, dict) and usage.get('prompt_tokens'):
-            return usage
-        return None
-    return None
+    return session.last_prompt_usage()
 
 
 def session_token_totals(session: Session) -> dict | None:
@@ -195,33 +183,7 @@ def session_token_totals(session: Session) -> dict | None:
         某请求没报拆分就不进缓存账（学 dsh：宁缺毋滥，不拿部分数据假装完整）。
     返回 None：整场没有任何真实 usage（如 fake 模式，前端就不显示）。
     """
-    cached = getattr(session, 'usage_totals', None)
-    if callable(cached):
-        return cached()
-    totals = {'input_tokens': 0, 'output_tokens': 0,
-              'cache_hit_tokens': 0, 'cache_miss_tokens': 0}
-    saw_usage = False
-    for event in session.events:
-        if event.type != 'assistant/message':
-            continue
-        data = event.data if isinstance(event.data, dict) else {}
-        usage = data.get('usage')
-        if not isinstance(usage, dict):
-            continue
-        prompt = usage.get('prompt_tokens')
-        output = usage.get('completion_tokens')
-        if not isinstance(prompt, (int, float)) or prompt < 0:
-            continue  # 这条 usage 不可用，跳过（对齐 dsh normalizeUsage 丢弃）
-        totals['input_tokens'] += int(prompt)
-        if isinstance(output, (int, float)) and output >= 0:
-            totals['output_tokens'] += int(output)
-        hit = usage.get('prompt_cache_hit_tokens')
-        miss = usage.get('prompt_cache_miss_tokens')
-        if isinstance(hit, (int, float)) and isinstance(miss, (int, float)):
-            totals['cache_hit_tokens'] += int(hit)
-            totals['cache_miss_tokens'] += int(miss)
-        saw_usage = True
-    return totals if saw_usage else None
+    return session.usage_totals()
 
 
 def cache_hit_rate(session: Session) -> float | None:
@@ -301,16 +263,23 @@ def wire_overflow_recovery(agent, *, keep_turns: int = 1) -> None:
     """
     hooks = agent.hooks
     outer = hooks.request_error
+    retried: tuple[int, int] | None = None
 
     async def on_request_error(ctx) -> str:
+        nonlocal retried
         if not _is_context_overflow(ctx.code, ctx.message):
             if outer is not None:
                 return await outer(ctx)
             return 'throw'
-        # 溢出：压缩旧回合腾空间，然后重试（摘要失败也重试一次，给模型机会）
-        await run_compaction(agent.session, agent.llm, keep_turns=keep_turns,
-                             model=agent.options.get('model', ''))
-        return 'retry'
+        # 无可压内容或压缩失败时，原样重发只会反复触发同一个 400。
+        # 即使压缩成功，同一步仍然溢出也要交还错误，避免无限追加请求和摘要。
+        key = (ctx.turn, ctx.step)
+        if retried == key:
+            return 'throw'
+        retried = key
+        compacted = await run_compaction(agent.session, agent.llm, keep_turns=keep_turns,
+                                         model=agent.options.get('model', ''))
+        return 'retry' if compacted else 'throw'
 
     hooks.request_error = on_request_error
 

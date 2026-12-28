@@ -295,7 +295,7 @@ KNOWN_SESSION_EVENT_TYPES = frozenset({
     'assistant/reasoning/chunk',
     # 流式汇总（issue #51）：每 step 一条，替代"每个流帧一条事件"。
     # 它**不是** surface 事件、也不带内容——内容已经在 assistant/message 与
-    # assistant/reasoning 里；这里只留"这次流式发生了多少帧、花了多久"。
+    # assistant/reasoning 里；这里只留"这次流式发生了多少帧、花了多久、首 token 等多久"。
     'assistant/stream',
     'compaction/end',
     'compaction/start',

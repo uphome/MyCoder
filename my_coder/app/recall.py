@@ -25,8 +25,8 @@
 
 ## 成本与新鲜度
 
-- **扫会话目录按 file stat 缓存**（`(mtime_ns, size)` 键控）：L0 每请求求值一次，
-  命中缓存时只做 `scandir` + `stat`；未命中才逐行扫（`values/persistence.py` 的
+- **扫会话目录按文件身份、时间与长度缓存**。L0 每请求求值一次，
+  命中缓存时只做 `scandir` + `stat`，本进程可验证的追加只折叠新增行。未命中才逐行扫（`values/persistence.py` 的
   `scan_log`，**不整包解析**——实测 45 MB 语料整包 `json.loads` 要 842 ms，
   只解析命中行 140 ms）。行扫描**只有这一份实现**，Web 的会话列表复用它。
 - **L1/L2 只解析目标会话**（当前会话直接用内存里的 `Session`，不重读盘）。
@@ -40,7 +40,7 @@ from pathlib import Path
 
 from ..state.session import Session
 from ..values.messages import Message, TextBlock, ToolCallBlock, ToolResultBlock
-from ..values.persistence import scan_log
+from ..values.persistence import LogVersion, scan_log
 from .workspace import normalize_recorded_workspace
 
 log = logging.getLogger('recall')
@@ -90,7 +90,7 @@ class SessionRow:
 # 而 Web 宿主**每个 seat 有自己的工作区**（`Seat.args` 只换 workspace）。少这一维时，
 # 第二个 seat 会拿到第一个 seat 的归属判定——L0 会列错会话，更糟的是**跨工作区授权
 # 会算错**（旧会话被算到别的 seat 的工作区上）。
-_SCAN_CACHE: dict[tuple[str, str], tuple[tuple[int, int], SessionRow]] = {}
+_SCAN_CACHE: dict[tuple[Path, str], tuple[LogVersion, SessionRow]] = {}
 
 
 @dataclass
@@ -118,14 +118,15 @@ def _scan_one(path: Path, default_workspace: str) -> SessionRow:
     title/workspace 后者覆盖）因此不会两边漂。这里只负责 stat 键控缓存 + 把日志里
     记录的工作区归一化（含"没记录过就跟随宿主默认"）。
     """
+    path = path.absolute()
     stat = path.stat()
-    key = (stat.st_mtime_ns, stat.st_size)
-    cache_key = (str(path), default_workspace)  # 见 _SCAN_CACHE 注释：缺第二维会串工作区
+    key = LogVersion.of(stat)
+    cache_key = (path, default_workspace)  # 见 _SCAN_CACHE 注释：缺第二维会串工作区
     cached = _SCAN_CACHE.get(cache_key)
     if cached is not None and cached[0] == key:
         return cached[1]
 
-    scan = scan_log(path, checkpoint_mark=CHECKPOINT_MARK)
+    scan = scan_log(path, checkpoint_mark=CHECKPOINT_MARK, version=key)
     # 与 seat 侧同一条归一化规则（否则"列表显示 A、工具在 B"最难查）；
     # 空白记录按"没记录过"处理——空白折成 cwd 就是一次静默换根（scan_log 已 strip）
     workspace = scan.workspace
@@ -166,7 +167,7 @@ def scan_sessions(sessions_dir: Path, default_workspace: str = '',
             continue
         try:
             rows.append(_scan_one(path, default_workspace))
-        except OSError as error:      # 单个文件读不了不该让整张列表消失
+        except (OSError, UnicodeDecodeError) as error:  # 可能刚写到半个 UTF-8 字符
             log.warning('cannot scan session %s: %s', path, error)
     rows.sort(key=lambda row: row.updated, reverse=True)
     return rows

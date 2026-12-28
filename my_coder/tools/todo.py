@@ -76,11 +76,9 @@ def fold_todos(session) -> list | None:
     - `todo/write` → 整表替换（last-write-wins）
     - 其他事件 → 保持现状（不再有 turn/start 清空）
     """
-    latest: list | None = None
-    for event in session.events:
-        if event.type == 'todo/write':
-            latest = event.data.get('todos') if isinstance(event.data, dict) else None
-    return latest
+    writes = session.events_of_type('todo/write')
+    data = writes[-1].data if writes else None
+    return data.get('todos') if isinstance(data, dict) else None
 
 
 def all_completed(todos: list | None) -> bool:

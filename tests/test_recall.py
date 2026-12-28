@@ -446,6 +446,71 @@ def test_scan_cache_does_not_leak_workspace_across_host_defaults(tmp_path):
     assert row_b.workspace == seat_b, '第二个 seat 拿到了第一个 seat 的默认工作区'
 
 
+def test_peer_append_updates_index_without_rereading_history(tmp_path, monkeypatch):
+    """两个活跃会话交替落盘时，已扫过的另一份日志只折叠新增行。"""
+    path = tmp_path / 'peer.jsonl'
+    peer = _compacted_session('peer', workspace=str(tmp_path), store=path)
+    live = _compacted_session('live', workspace=str(tmp_path))
+    assert '[peer] 3 条用户话' in session_index_text(live, tmp_path, str(tmp_path))
+    original = Path.open
+
+    def watch_open(self, mode='r', *args, **kwargs):
+        assert self != path or 'r' not in mode, '不应重读已在本进程验证的历史'
+        return original(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, 'open', watch_open)
+    peer.append('turn/start', {'turn': 3})
+    message = peer.append('user/message', create_user_message([TextBlock(text='中文增量')]),
+                          surface_op='append')
+    peer.append('user/message', create_user_message([TextBlock(text='摘要')]),
+                surface_op='replace', shadowed=(message.seq, message.seq))
+    peer.append('compaction/start', {'compaction_id': 'test'})
+    peer.append('session/title', {'title': '新标题', 'source': 'user'})
+    index = session_index_text(live, tmp_path, str(tmp_path))
+    assert '[peer] 4 条用户话 · 「新标题」 · 3 回合 · 已压缩×1' in index
+    peer.append('session/workspace', {'workspace': str(tmp_path / 'other')})
+    assert '[peer]' not in session_index_text(live, tmp_path, str(tmp_path))
+
+
+def test_index_rechecks_workspace_after_file_replacement_and_truncation(tmp_path):
+    """替换日志时，即使长度和时间戳相同也要丢弃旧工作区及其摘要。"""
+    import os
+
+    logs = tmp_path / 'logs'
+    logs.mkdir()
+    path = logs / 'peer.jsonl'
+    workspace = str(tmp_path / 'aaa')
+    other = str(tmp_path / 'bbb')
+    _compacted_session('peer', workspace=workspace, store=path)
+    assert scan_sessions(logs)[0].workspace == workspace
+    previous = path.stat()
+    replacement = tmp_path / 'replacement'
+    replacement.write_bytes(path.read_bytes().replace(b'aaa', b'bbb'))
+    os.utime(replacement, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+    replacement.replace(path)
+    assert scan_sessions(logs)[0].workspace == other
+    path.write_bytes(b'')
+    row = scan_sessions(logs, default_workspace=workspace)[0]
+    assert row.workspace == workspace and row.events == 0 and not row.title
+
+
+def test_index_skips_partial_workspace_line_until_it_is_complete(tmp_path):
+    """并发读取不能把半行的新归属静默降级成默认工作区，补齐后重新扫描。"""
+    path = tmp_path / 'peer.jsonl'
+    peer = _compacted_session('peer', store=path)
+    prefix = path.read_bytes()
+    assert scan_sessions(tmp_path, str(tmp_path))[0].workspace == str(tmp_path)
+    workspace = str(tmp_path / '其他')
+    peer.append('session/workspace', {'workspace': workspace})
+    complete = path.read_bytes()
+    path.write_bytes(complete[:len(prefix) + 20])
+    assert scan_sessions(tmp_path, str(tmp_path)) == []
+    path.write_bytes(complete[:complete.index('其他'.encode()) + 1])
+    assert scan_sessions(tmp_path, str(tmp_path)) == []
+    path.write_bytes(complete)
+    assert scan_sessions(tmp_path, str(tmp_path))[0].workspace == workspace
+
+
 def test_trace_scope_respects_the_step_filter():
     """缺陷：trace 分支写在 step 过滤**之前**，`step=2` 会把整回合所有步的推理都带出来
     （一步最多 600 字符 × 几十步）——模型点开一步，却拿到整回合的私密推理。"""

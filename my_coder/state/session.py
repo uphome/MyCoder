@@ -12,6 +12,7 @@ derive_messages 只折叠 surface 投影，是纯函数：同一段日志永远�
 from __future__ import annotations
 
 from collections.abc import Callable
+from math import isfinite
 from typing import cast
 
 from ..values.messages import (
@@ -28,6 +29,24 @@ from ..values.persistence import iter_events, scan_index
 # surface_op 校验：这三类必须带 surface_op（'append' 或 'replace'），
 # 其他类型带了就报错——保证在写入时刻暴露，而不是 derive 时才发现。
 SURFACE_EVENT_TYPES = frozenset({'user/message', 'assistant/message', 'tool/result'})
+
+
+def _token_count(value: object) -> int | None:
+    """供应商缺报、负数或非有限值都算未知，避免坏用量中断消息落盘。"""
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    if isinstance(value, float) and isfinite(value) and value >= 0:
+        return int(value)
+    return None
+
+
+def _visible_message(event: SessionEvent) -> Message | None:
+    if event.type == 'assistant/message':
+        message = cast(dict, event.data)['message']
+        return message if message.content else None
+    if event.type in ('user/message', 'tool/result'):
+        return cast(Message, event.data)
+    return None
 
 
 class Session:
@@ -55,10 +74,13 @@ class Session:
         # `events` 的按变更缓存（issue #46 ②）：`None` = 脏，下次访问重建一次。
         # 失效点只有两个（`append` / `adopt`）——`_log` 没有别的写入者。
         self._events_cache: tuple[SessionEvent, ...] | None = None
-        # 模型可见消息的投影缓存。每次请求都需要这份历史，重复从 surface 逐条折叠
-        # 会让长会话在真正调用 API 前越来越慢。消息对象本身是 frozen 值对象，缓存
-        # 只保存元组，调用方仍拿到新的 list，不能通过返回值改写缓存。
-        self._derived_cache: tuple[Message, ...] | None = None
+        # 普通请求前几乎总有新消息，整表失效的缓存很难命中。追加时只投影新增节点，
+        # 压缩改变历史顺序才重建。列表只保存不可变消息的引用，读者拿独立副本。
+        self._derived: list[Message] = []
+        # 仅索引状态栏反复查的稀疏事件，避免额外复制整份日志。
+        self._status_events: dict[str, list[SessionEvent]] = {
+            'todo/write': [], 'tool/background/start': [], 'tool/background/result': [],
+        }
         # usage 账本在追加/重放时增量维护，避免每个 turn/end 重扫整份日志。
         self._usage_totals = {
             'input_tokens': 0, 'output_tokens': 0,
@@ -133,6 +155,13 @@ class Session:
         给"事件只追加"的增量投影用：整表 `events` 在这个场景下等于每请求重扫一遍。
         """
         return tuple(self._log[index:])
+
+    def events_of_type(self, type_: str) -> tuple[SessionEvent, ...]:
+        """按日志顺序读取同类事件，状态栏常用类型走稀疏索引。"""
+        indexed = self._status_events.get(type_)
+        if indexed is not None:
+            return tuple(indexed)
+        return tuple(event for event in self._log if event.type == type_)
 
     @property
     def surface(self) -> tuple[int, ...]:
@@ -227,12 +256,16 @@ class Session:
         第二次压缩的区间会把范围里的无关节点误吞（演示见测试）。用两端 seq
         在 surface 中的索引定位连续段，就能正确处理嵌套/连续多次 replace。
         """
+        indexed = self._status_events.get(event.type)
+        if indexed is not None:
+            indexed.append(event)
         if event.type == 'assistant/message':
             self._update_usage(event)
-        if event.surface_op in ('append', 'replace'):
-            self._derived_cache = None
         if event.surface_op == 'append':
             self._surface.append(event.seq)
+            message = _visible_message(event)
+            if message is not None:
+                self._derived.append(message)
             return
         if event.surface_op != 'replace':
             return
@@ -244,6 +277,9 @@ class Session:
         # 遮蔽的是 [start_idx, end_idx] 这段连续节点（含两端），原位插入 checkpoint
         del self._surface[start_idx:end_idx + 1]
         self._surface.insert(start_idx, event.seq)
+        # 空助手消息不占模型列表的位置，不能把 surface 的下标直接拿来切消息列表。
+        self._derived = [msg for seq in self._surface
+                         if (msg := _visible_message(self.by_seq(seq))) is not None]
 
     def _update_usage(self, event: SessionEvent) -> None:
         """在追加/重放 assistant/message 时更新 token 投影缓存。"""
@@ -252,19 +288,18 @@ class Session:
         if not isinstance(usage, dict):
             self._last_prompt_usage = None
             return
-        prompt = usage.get('prompt_tokens')
-        output = usage.get('completion_tokens')
-        if isinstance(prompt, (int, float)) and prompt >= 0:
-            self._usage_totals['input_tokens'] += int(prompt)
-            if isinstance(output, (int, float)) and output >= 0:
-                self._usage_totals['output_tokens'] += int(output)
-            hit = usage.get('prompt_cache_hit_tokens')
-            miss = usage.get('prompt_cache_miss_tokens')
-            if isinstance(hit, (int, float)) and isinstance(miss, (int, float)):
-                self._usage_totals['cache_hit_tokens'] += int(hit)
-                self._usage_totals['cache_miss_tokens'] += int(miss)
-            self._saw_usage = True
-        self._last_prompt_usage = usage if usage.get('prompt_tokens') else None
+        prompt = _token_count(usage.get('prompt_tokens'))
+        self._last_prompt_usage = usage if prompt else None
+        if prompt is None:
+            return
+        self._usage_totals['input_tokens'] += prompt
+        self._usage_totals['output_tokens'] += _token_count(usage.get('completion_tokens')) or 0
+        hit = _token_count(usage.get('prompt_cache_hit_tokens'))
+        miss = _token_count(usage.get('prompt_cache_miss_tokens'))
+        if hit is not None and miss is not None:
+            self._usage_totals['cache_hit_tokens'] += hit
+            self._usage_totals['cache_miss_tokens'] += miss
+        self._saw_usage = True
 
     def derive_messages(self) -> list[Message]:
         """模型可见的消息历史：按 surface 顺序折叠，每个节点投影一次。
@@ -273,21 +308,7 @@ class Session:
         注意 assistant/message 的空 content 会被跳过——
         比如 finish_reason=length 但没有任何输出时，不产生模型消息。
         """
-        if self._derived_cache is None:
-            out: list[Message] = []
-            for seq in self._surface:
-                event = self.by_seq(seq)
-                if event.type == 'user/message':
-                    out.append(cast(Message, event.data))
-                elif event.type == 'assistant/message':
-                    # assistant/message 的 data = {'message': Message}——表面上的入口点
-                    message = cast(dict, event.data)['message']
-                    if message.content:
-                        out.append(message)
-                elif event.type == 'tool/result':
-                    out.append(cast(Message, event.data))
-            self._derived_cache = tuple(out)
-        return list(self._derived_cache)
+        return self._derived.copy()
 
     def usage_totals(self) -> dict | None:
         """返回会话级 token 账的快照，追加事件时增量维护。"""

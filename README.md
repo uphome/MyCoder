@@ -144,6 +144,8 @@ SSE 流和工作区日志。打开两个标签页后分别创建会话并发送�
 消息投影和 token 账，避免长会话在每次请求前重复折叠整份日志。新版前端还会合并同一会话的
 重复历史重放请求，快速切换或重复点击不会把相同 JSONL 并行读取多次。
 
+性能指标和复现命令见 [docs/performance.md](docs/performance.md)。
+
 ### 长会话不会撑爆
 
 `compaction` 把旧回合折叠成结构化 checkpoint（四步事务 + `<compacted-summary>` 标签）：
@@ -215,7 +217,7 @@ Web 端默认只绑 `127.0.0.1` 且不校验来源——**不要**把它暴露�
 ```sh
 conda run -n agent-demo python -m ruff check my_coder tests eval
 conda run -n agent-demo python -m mypy my_coder
-conda run -n agent-demo python -m pytest  # 325 个测试（4 条平台相关会 skip）
+conda run -n agent-demo python -m pytest  # 330 个测试（4 条平台相关会 skip）
 ```
 
 前端改动还要在 `web/ui/` 运行 `pnpm test && pnpm type && pnpm lint && pnpm build`。

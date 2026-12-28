@@ -122,7 +122,7 @@ def _runtime_status(sessions_dir: Path, default_workspace: str,
     return status
 
 
-def build_agent(session: Session, args, ui_state: dict, hooks=None,
+def build_agent(session: Session, args, ui_state: dict | None, hooks=None,
                 *, recall: bool = True, recall_guidance: bool = True) -> Agent:
     """组装一次完整 agent。
 
@@ -270,14 +270,14 @@ def build_agent(session: Session, args, ui_state: dict, hooks=None,
         progress=_progress_policy(args),
     )
 
-    def on_event(event) -> None:
-        # UI 是日志的投影：渲染逻辑在模块级 render_event（resume 重放共用同一份）
-        render_event(event, args.hide_reasoning, ui_state)
+    # 只有 CLI 提供终端状态。Web 已经订阅 SSE，再逐帧刷新 stdout 会拖慢共享的
+    # 事件循环，还会把不同会话的正文、思考和工具参数混在宿主的控制台里。
+    if ui_state is not None:
+        def on_event(event) -> None:
+            render_event(event, args.hide_reasoning, ui_state)
 
-    session.on_event(on_event)
-    # 流式帧走独立通道（issue #51）：帧不落日志，但仍要实时渲染（打字机）。
-    # 若这里漏挂，终端就只剩"每步一条结果"——信息不缺，体验全丢。
-    session.on_stream(on_event)
+        session.on_event(on_event)
+        session.on_stream(on_event)
 
     # 真实模式下的上下文压缩双机制（fake 模式都不开——脚本 llm 不能真摘要）：
     # 1. 溢出恢复：模型报上下文过长错误 → 压缩后重试（恒开，错误兜底）

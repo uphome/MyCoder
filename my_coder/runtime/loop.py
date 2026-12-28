@@ -45,37 +45,39 @@ class _BlockAssembler:
     """
 
     def __init__(self) -> None:
-        self.text = ''
-        self.reasoning = ''
+        self._text: list[str] = []
+        self.reasoning_parts: list[str] = []
         self.finish_reason: str | None = None
         self.usage: dict | None = None
         self._tool_calls: dict[int, dict] = {}  # index -> {'id','name','arguments'} 增量累积
 
     def push(self, chunk: StreamChunk) -> None:
-        """吞一个流帧：text/reasoning 直接拼接，工具调用按 index 累积（arguments 是 += 不是 =）。"""
-        self.text += chunk.text
-        self.reasoning += chunk.reasoning
+        """按帧保留片段，结算时只拼一次，避免长输出反复复制全部前缀。"""
+        if chunk.text:
+            self._text.append(chunk.text)
+        if chunk.reasoning:
+            self.reasoning_parts.append(chunk.reasoning)
         if chunk.finish_reason:
             self.finish_reason = chunk.finish_reason
         if chunk.usage:
             self.usage = chunk.usage
         for delta in chunk.tool_calls:
-            call = self._tool_calls.setdefault(delta.index, {'id': '', 'name': '', 'arguments': ''})
+            call = self._tool_calls.setdefault(delta.index, {'id': '', 'name': '', 'arguments': []})
             if delta.id:
                 call['id'] = delta.id
             if delta.name:
                 call['name'] = delta.name
             if delta.arguments:
-                call['arguments'] += delta.arguments
+                call['arguments'].append(delta.arguments)
 
     def blocks(self) -> list:
         """输出最终 blocks：text（非空才有）+ 按 index 排序的工具调用。"""
         blocks: list = []
-        if self.text:
-            blocks.append(TextBlock(text=self.text))
+        if self._text:
+            blocks.append(TextBlock(text=''.join(self._text)))
         for index in sorted(self._tool_calls):
             call = self._tool_calls[index]
-            blocks.append(ToolCallBlock(id=call['id'], name=call['name'], arguments=call['arguments']))
+            blocks.append(ToolCallBlock(id=call['id'], name=call['name'], arguments=''.join(call['arguments'])))
         return blocks
 
     def partial_text(self, limit: int = ATTEMPT_PARTIAL_MAX_CHARS) -> str:
@@ -84,9 +86,10 @@ class _BlockAssembler:
         为什么留它：请求失败或被杀时，日志原先只剩半截 stream，事后答不出
         "它到哪一步才挂的"。截到 `limit` 就够判断了，记全文只会把日志撑大。
         """
-        if len(self.text) <= limit:
-            return self.text
-        return self.text[:limit] + f'…(+{len(self.text) - limit} chars)'
+        text = ''.join(self._text)
+        if len(text) <= limit:
+            return text
+        return text[:limit] + f'…(+{len(text) - limit} chars)'
 
 
 async def run_turn(agent) -> bool:
@@ -114,6 +117,7 @@ async def run_turn(agent) -> bool:
     aborted 和 error 记完账后必须重新抛——不能吞掉取消和架构性失败。
     返回 agent.inbox.has_pending：还有排队输入就再来一个 turn。
     """
+    prepare_started = time.monotonic()
     session = agent.session
     turn = agent._last_turn + 1
     session.append('turn/start', {'turn': turn})
@@ -165,8 +169,10 @@ async def run_turn(agent) -> bool:
             for message in messages:
                 # 认领到的消息在此刻浮上水面：从队列载荷变成模型记忆
                 session.append('user/message', message, surface_op='append')
-            outcome = await _run_step(agent, turn, step, assembly, config=config,
+            outcome = await _run_step(agent, turn, step, assembly, prepare_started, config=config,
                                       closing=closing_step)
+            # 工具及审批已结束，从这里起才是下一步请求的准备时间。
+            prepare_started = time.monotonic()
             session.append('step/end', {'turn': turn, 'step': step})
             if end_reason != 'max-tokens':     # max-tokens 粘性：不降级
                 end_reason = outcome
@@ -200,7 +206,7 @@ async def _resolve_pre_step(agent, turn: int, step: int, claimed: list[Message])
     return await agent.hooks.pre_step(ctx, default)
 
 
-async def _run_step(agent, turn: int, step: int, assembly: dict,
+async def _run_step(agent, turn: int, step: int, assembly: dict, prepare_started: float,
                     config: dict | None = None, closing: bool = False) -> str | None:
     """一个 step：**只发一次**模型请求（+ 它发起的工具调用）。返回结束原因。
 
@@ -245,7 +251,7 @@ async def _run_step(agent, turn: int, step: int, assembly: dict,
         # 纯函数）；无内容时贡献者返回 None，循环一行都不多叠。
         # 它不是事件，但 request/header.runtime_status 会把 {名字: 原文} 记下来供审计。
         statuses = agent.runtime_status.collect(session)
-        messages = list(session.derive_messages())
+        messages = session.derive_messages()
         for _, text in statuses:
             messages.append(create_user_message([TextBlock(text=text)]))
         if closing and agent.progress.closing_text:
@@ -288,10 +294,19 @@ async def _run_step(agent, turn: int, step: int, assembly: dict,
         # 内容只有 8.9 KB）；内容并没有丢——`_BlockAssembler` 就是用同一批 chunk 拼出
         # `assistant/message`（正文 + 工具调用参数）与 `assistant/reasoning`（思维链全文）的。
         stream_started = time.monotonic()
+        ttft_ms: float | None = None
+        frame_work_s = 0.0
         frames = reasoning_frames = 0
         text_chars = reasoning_chars = 0
         try:
             async for chunk in agent.llm.stream(request):
+                # 只累计拿到帧之后的本地同步工作。等待下一帧还含客户端编解码和调度，
+                # 无法从这个边界单独推导供应商的推理时间。
+                received = time.monotonic()
+                if ttft_ms is None and (chunk.text or chunk.reasoning or any(
+                    delta.name or delta.arguments for delta in chunk.tool_calls
+                )):
+                    ttft_ms = round((received - stream_started) * 1000, 3)
                 # 纯思维链帧只发 reasoning 帧，不产生空的 assistant/chunk。
                 if chunk.text or chunk.tool_calls or chunk.finish_reason or chunk.usage:
                     session.emit_stream('assistant/chunk', {
@@ -306,6 +321,7 @@ async def _run_step(agent, turn: int, step: int, assembly: dict,
                     reasoning_frames += 1
                     reasoning_chars += len(chunk.reasoning)
                 assembler.push(chunk)
+                frame_work_s += time.monotonic() - received
         except asyncio.CancelledError:
             # 取消是一类**尝试的结局**（不是成功）：留档后原样放行（不变式⑤）。
             # 不记的话日志里只剩半截 stream，事后答不出"这次请求怎么了"。
@@ -325,15 +341,17 @@ async def _run_step(agent, turn: int, step: int, assembly: dict,
             if action == 'retry':
                 # 重发要重新解析路由（钩子可能已经改了 model/max_tokens），
                 # 不能拿失败前那份快照再发一次
+                prepare_started = time.monotonic()
                 attempt = await _resolve_request(agent, turn, step)
                 continue
             raise
 
-        if assembler.reasoning:
+        stream_ended = time.monotonic()
+        if assembler.reasoning_parts:
             session.append('assistant/reasoning', {
                 'turn': turn,
                 'step': step,
-                'reasoning': assembler.reasoning,
+                'reasoning': ''.join(assembler.reasoning_parts),
             })
 
         message = create_assistant_message(
@@ -350,6 +368,8 @@ async def _run_step(agent, turn: int, step: int, assembly: dict,
         # 落 `ignorable=True`：这是**词汇增长**（新类型），旧读取者不认识它可以跳过，
         # 所以按仓库规则**不 bump 格式版本**（结构性变化才 bump）。
         if frames or reasoning_frames:
+            # 保留旧版整数 ms 的语义。新字段均取同一单调时钟，不依赖日志墙钟精度。
+            finalized = time.monotonic()
             session.append('assistant/stream', {
                 'turn': turn,
                 'step': step,
@@ -357,7 +377,12 @@ async def _run_step(agent, turn: int, step: int, assembly: dict,
                 'reasoning_frames': reasoning_frames,
                 'text_chars': text_chars,
                 'reasoning_chars': reasoning_chars,
-                'ms': round((time.monotonic() - stream_started) * 1000),
+                'ms': round((finalized - stream_started) * 1000),
+                'ttft_ms': ttft_ms,
+                'prepare_ms': round((stream_started - prepare_started) * 1000, 3),
+                'stream_ms': round((stream_ended - stream_started) * 1000, 3),
+                'frame_work_ms': round(frame_work_s * 1000, 3),
+                'finalize_ms': round((finalized - stream_ended) * 1000, 3),
             }, ignorable=True)
 
         if assembler.finish_reason == 'length':

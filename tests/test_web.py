@@ -24,7 +24,7 @@ from my_coder.values.messages import (
 from my_coder.values.persistence import load_events, save_event
 
 
-def test_web_chat_streams_events(tmp_path):
+def test_web_chat_streams_events(tmp_path, capsys):
     from fastapi.testclient import TestClient
 
     from my_coder import web
@@ -63,6 +63,8 @@ def test_web_chat_streams_events(tmp_path):
     history = payload['history']
     assert history[0]['role'] == 'user'
     assert any(m['role'] == 'assistant' and m['text'] for m in history)
+    # SSE 是 Web 的唯一实时输出，终端不应逐帧重复刷新或泄露对话内容。
+    assert capsys.readouterr().out == ''
 
 
 def test_history_projects_reasoning_per_request(tmp_path):
