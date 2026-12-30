@@ -44,6 +44,9 @@ def test_ui_is_served_or_explains_how_to_build():
         pytest.skip('web/ui/dist 未构建')
     assert response.status_code == 200
     assert 'id="root"' in response.text, 'React 挂载点必须在'
+    assert response.headers['cache-control'] == 'no-cache'
+    cached = client.get('/ui/index.html', headers={'If-None-Match': response.headers['etag']})
+    assert cached.status_code == 304 and cached.headers['cache-control'] == 'no-cache'
 
 
 def test_root_prefers_component_ui_when_built():
@@ -81,6 +84,8 @@ def test_ui_ships_relative_asset_paths():
     for path in assets:
         response = client.get(f'/ui/{path}')
         assert response.status_code == 200 and response.content, path
+        if re.search(r'\.[a-f0-9]{8}\.(css|js)$', path):
+            assert 'immutable' in response.headers['cache-control']
 
 
 def test_models_probe_shape():

@@ -10,6 +10,8 @@ import sys
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
+MODEL_PHASES = ('before_model_ms', 'model_wait_ms', 'after_model_ms', 'outside_model_ms')
+
 
 def summary(samples: list[float]) -> dict:
     """用线性插值算百分位。缺测和测得零毫秒要能区分。"""
@@ -33,12 +35,16 @@ def summary(samples: list[float]) -> dict:
 
 def environment() -> dict:
     """只记录评测软件环境，不读密钥、工作区路径或提示词。"""
+    root = Path(__file__).resolve().parents[2]
     try:
+        # 在工作树的 .eval 内解压旧代码时，不能把外层候选版本误记成基线。
+        if not (root / '.git').exists():
+            raise FileNotFoundError
         revision = subprocess.check_output(
-            ['git', 'rev-parse', '--short', 'HEAD'], stderr=subprocess.DEVNULL, text=True,
+            ['git', 'rev-parse', '--short', 'HEAD'], cwd=root, stderr=subprocess.DEVNULL, text=True,
         ).strip()
         if subprocess.run(['git', 'diff', '--quiet', 'HEAD', '--', 'my_coder', 'eval/performance'],
-                          stderr=subprocess.DEVNULL).returncode:
+                          cwd=root, stderr=subprocess.DEVNULL).returncode:
             revision += '-dirty'
     except (OSError, subprocess.CalledProcessError):
         revision = None

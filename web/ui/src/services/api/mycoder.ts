@@ -35,7 +35,13 @@ export type HistoryRow = {
   tool_results: AgentToolResult[]
   hidden?: [number, number]
 }
-export type Snapshot = SessionDetails & { history: HistoryRow[]; evicted?: string[]; activity?: Activity | null }
+export type TurnOutcome = { reason: string; message?: string; code?: string; http_status?: number }
+export type Snapshot = SessionDetails & {
+  history: HistoryRow[]
+  evicted?: string[]
+  activity?: Activity | null
+  last_issue?: TurnOutcome | null
+}
 type DirectoryItem = {
   id: string
   title: string | null
@@ -66,9 +72,10 @@ export const checkResponse = async (response: Response): Promise<Response> => {
   return response
 }
 
-const json = async <T>(path: string, body?: unknown): Promise<T> => {
+const json = async <T>(path: string, body?: unknown, signal?: AbortSignal): Promise<T> => {
   const response = await fetch(path, body === undefined ? { cache: 'no-store' } : {
     method: 'POST',
+    signal,
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
   })
@@ -78,8 +85,15 @@ const json = async <T>(path: string, body?: unknown): Promise<T> => {
 const sessionPath = (id: string) => '/sessions/' + encodeURIComponent(id)
 export const loadMeta = () => json<Meta>('/meta')
 export const loadActivity = () => json<Record<string, Activity>>('/sessions/activity')
-export const listSessions = async (): Promise<ChatSummary[]> => {
-  const items = await json<DirectoryItem[]>('/sessions')
+export const listSessions = async (ids?: ReadonlySet<string>): Promise<ChatSummary[]> => {
+  if (ids?.size === 0) {
+    return []
+  }
+  const params = new URLSearchParams()
+  ids?.forEach((id) => params.append('sid', id))
+  // 后台标签积攒了过多变更时合并成一次常规目录请求，避免超过代理的 URL 长度限制。
+  const filter = params.toString()
+  const items = await json<DirectoryItem[]>('/sessions' + (filter && filter.length < 4000 ? '?' + filter : ''))
   return items.map((item) => ({
     id: item.id,
     title: item.title || (item.summary === '(empty)' ? '' : item.summary),
@@ -94,6 +108,8 @@ export const listSessions = async (): Promise<ChatSummary[]> => {
 export const openSession = (id: string) => json<Snapshot>(sessionPath(id) + '/switch', {})
 // 压缩结束后只刷新指定会话，不要把其他标签页已经切走的全局焦点抢回来。
 export const loadHistory = (id: string) => json<Snapshot>('/history?sid=' + encodeURIComponent(id))
+export const resolveWorkspace = (workspace: string, signal: AbortSignal) =>
+  json<{ workspace: string }>('/workspaces/resolve', { workspace }, signal)
 export const createSession = (workspace: string) => json<Snapshot>('/sessions/new', { workspace })
 export const setTitle = (id: string, title: string) =>
   json<{ title: string }>(sessionPath(id) + '/title', { title })

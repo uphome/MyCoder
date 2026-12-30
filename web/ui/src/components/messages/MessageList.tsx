@@ -1,6 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
+import { useTranslate } from '../../i18n/index.js'
 import type { HostedSession } from '../../services/api/mycoder.js'
+import { IconChevronDownOutline14 } from '../base/icons.js'
 import { ApprovalCard, PendingQueue } from './AgentActivity.js'
 import { closeSearchPanel } from '../search/searchPanelState.js'
 import { AssistantMessage } from './AssistantMessage.js'
@@ -21,9 +23,12 @@ export const MessageList = ({
   footer: React.ReactNode
 }) => {
   const isMobile = useIsMobile()
+  const t = useTranslate()
   const scrollRef = useRef<HTMLDivElement>(null)
   const contentRef = useRef<HTMLDivElement>(null)
+  const dockRef = useRef<HTMLDivElement>(null)
   const stickyRef = useRef(true)
+  const [following, setFollowing] = useState(true)
   const scrollTopRef = useRef(0)
   const messages = session.messages
   const lastMessageId = messages.at(-1)?.id
@@ -34,6 +39,11 @@ export const MessageList = ({
       scrollTopRef.current = el.scrollTop
     }
   }, [])
+  const followLatest = useCallback(() => {
+    stickyRef.current = true
+    setFollowing(true)
+    scrollToBottom()
+  }, [scrollToBottom])
 
   // 内容、键盘和输入框高度变化时，继续遵循当前跟随状态。
   useLayoutEffect(() => {
@@ -45,21 +55,20 @@ export const MessageList = ({
     const observer = new ResizeObserver(scrollToBottom)
     observer.observe(content)
     observer.observe(scroll)
+    if (dockRef.current) {
+      observer.observe(dockRef.current)
+    }
     return () => observer.disconnect()
   }, [isMobile, scrollToBottom])
 
   // 切会话或用户主动发言时滚到底部。阅读旧消息时，后续工具步骤和压缩点不应抢走滚动位置。
-  const lastUserId = messages.at(-1)?.role === 'user' ? lastMessageId : undefined
+  const lastUserId = streaming && messages.at(-1)?.role === 'user' ? lastMessageId : undefined
   useLayoutEffect(() => {
     if (lastUserId) {
-      stickyRef.current = true
-      scrollToBottom()
+      followLatest()
     }
-  }, [lastUserId, scrollToBottom])
-  useLayoutEffect(() => {
-    stickyRef.current = true
-    scrollToBottom()
-  }, [session.id, scrollToBottom])
+  }, [lastUserId, followLatest])
+  useLayoutEffect(followLatest, [session.id, followLatest])
 
   useEffect(closeSearchPanel, [session.id, lastMessageId])
 
@@ -77,10 +86,9 @@ export const MessageList = ({
     const onScroll = () => {
       const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < STICKY_THRESHOLD
       // 仅在用户向上滚动时停止跟随底部，布局或内容增高时保持跟随状态。
-      if (nearBottom) {
-        stickyRef.current = true
-      } else if (el.scrollTop < scrollTopRef.current) {
-        stickyRef.current = false
+      if (nearBottom !== stickyRef.current && (nearBottom || el.scrollTop < scrollTopRef.current)) {
+        stickyRef.current = nearBottom
+        setFollowing(nearBottom)
       }
       scrollTopRef.current = el.scrollTop
     }
@@ -117,7 +125,17 @@ export const MessageList = ({
             ))}
           </div>
         </div>
-        {footer}
+        <div className={styles.dock} ref={dockRef}>
+          {!following && (
+            <button type="button" className={styles.jump} onClick={followLatest}
+              aria-label={t(session.approvals.length ? 'approvalPending' : 'sessionLatest')}
+              title={t('sessionLatest')}>
+              {session.approvals.length > 0 && <span>{t('approvalPending')}</span>}
+              <IconChevronDownOutline14 />
+            </button>
+          )}
+          {footer}
+        </div>
       </div>
     </ScrollToBottomContext.Provider>
   )

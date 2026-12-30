@@ -51,12 +51,10 @@ harness 的四个核心设计：
 
 ### 3.1 日志是唯一事实源，记忆 = 日志的投影
 
-整个架构最核心的一句话：
+> **模型的记忆 = 日志的可见投影 = derive_messages() 的输出**
 
-> **模型的记忆 = 日志的投影 = derive_messages() 的输出 = 下次 request 的 messages**
-
-"记忆"不是一份独立存储的对话状态——它根本没被存下来。每次发起模型
-请求前，循环实时地从日志折叠出来（`runtime/loop.py` 调 `session.derive_messages()`）：
+追加与重放都增量维护同一份历史。`runtime/loop.py` 在请求前调用 `session.request_messages(extra)`，
+将这份历史和本次请求的运行时状态、收尾提示合成不可变元组。临时内容不会改变下一轮的历史。
 
 - 删掉日志 → 记忆消失
 - 重放日志 → 记忆完整还原
@@ -68,8 +66,8 @@ harness 的四个核心设计：
 
 ### 3.2 surface：浮上水面的才是记忆
 
-把日志想象成一片海：**所有**事件都沉入海底（含痕迹数据——流式 chunk、
-turn/step 边界、todo 更新、spliced 队列账目），但模型只能看见**海面**。
+日志保留 turn/step 边界、todo 更新、spliced 队列账目和每步流式汇总等痕迹事件。
+逐帧增量只发给实时订阅者。模型历史只包含带有可见操作的消息。
 
 只有三类事件能浮上水面（`SURFACE_EVENT_TYPES`）：
 
@@ -289,8 +287,11 @@ _run_one → _run_group（补记账）→ _execute_tool_calls（补记账）
 - wire 翻译的讲究：工具结果在内部是 user 角色消息，wire 层变成
   `role: 'tool'`；带工具调用的助手消息 content 必须是 null；tools 要
   function 包装格式
-- `_tool_call_deltas` 处理工具调用的碎片重组：id 只出现在第一帧、
-  arguments 分散在多帧，靠 `index_by_id` 字典补全
+- `_tool_call_deltas` 按 index 在 `calls_by_index` 保存调用 ID 和名称。它们可以分帧出现，
+  同一编号的身份冲突、重复 ID 或缺少关键字段会使本次请求失败，防止把参数拼到错误工具上。
+- 兼容接口可用 `finish_reason` 或 `[DONE]` 表示结束，末尾独立的 usage 帧仍计入账本。
+  两个结束标记都缺失、服务端报错、内容过滤或资源不足时按失败结算，禁止派发已缓存的工具调用。
+  `length` 只保留已生成正文和用量，丢弃尚未完成的工具片段，避免下一轮出现无结果的调用。
 
 ### 3.11 JSONL 编解码：tagged dict 方案
 
@@ -526,7 +527,7 @@ live 段的语义（`prompt.render` 每次模型请求求值一次）正好覆�
 
 **探测（确定性，不靠模型自觉）**：`InstructionLoader` 每次渲染读根目录候选文件
 （`AGENTS.md`、`CLAUDE.md`，按候选顺序）并按 `(mtime_ns, size)` 缓存；子目录清单每回合
-重扫一次（`os.walk` 原地剪枝隐藏目录/缓存，`dirnames` 排序后再走——不排的话提前
+重扫一次（`os.walk` 跳过隐藏目录、`__pycache__` 和 `node_modules`，`dirnames` 排序后再走——不排的话提前
 `break` 收前 N 条会因文件系统顺序不同而给出不同子集，段字节就不可复现）；候选路径先
 `resolve()` 再判是否仍在工作区内——**指向工作区外的符号链接不注入**，按"读不到"报出来
 （工具层已经用 `resolve_in_workspace` 拦住同一条路，指令读取是宿主的另一条路径，不拦就
@@ -658,7 +659,7 @@ workspace 沙箱）；DSH 式沙箱承诺又把可读范围锁在工作区内。
 | 规则 | 落地 | 为什么 |
 |---|---|---|
 | **创建时定下，之后不可变** | `POST /sessions/new {"workspace": …}`；已有会话再给 workspace → 400 `workspace is fixed` | 半个对话换了沙箱根，前几轮读 A、后几轮写 B，语义上说不清楚。换目录 = 新建对话（DSH 同样靠 cwd 不可变绕开了"切换后重建什么"） |
-| **写进日志（痕迹事件）** | `session/workspace` + `Session.workspace()` 从日志倒读 | 与 `session/title` 同构：**配置事实也从日志读回来**（"日志是唯一事实源"），于是换进程、隔几天再打开还回到同一个目录。它是 trace：不进 `derive_messages`（不变式 ②） |
+| **写进日志（痕迹事件）** | `Session.workspace()` 读取 `session/workspace` 索引末条 | 追加和重放共用同一份投影。重启后仍回到相同目录，工作区事件不进 `derive_messages` |
 | **每个 seat 一份 args** | `Seat.args`（复制宿主参数，只换 `workspace`） | 工具沙箱、指令探测、技能表、`{{workspace}}` 叙事全是 `build_agent` 当场从 `args.workspace` 派生的——所以"每会话一套"就是"每会话一份 args"，不需要给 Seat 挂派生对象 |
 
 **旧会话与三态**：本功能之前建的会话日志里没有这条事件 → 跟随宿主默认工作区，
@@ -667,8 +668,9 @@ workspace 沙箱）；DSH 式沙箱承诺又把可读范围锁在工作区内。
 另一个项目，而模型以为自己还在原来的目录里（这正是 DSH `session/conflict` 要防的事）。
 两处细节（都来自 review）：**记录是空白**的按"没记录过"处理（空白不是路径，放它进
 `resolve()` 会折叠成进程 cwd，那就是一次静默换根）；列表项带 `workspace_ok`（目录还在不在），
-目录已失效的会话在界面上提前标出来，而**已经开着的 seat 不会因为目录被删就被打断**——
-只有重新打开时才校验（运行中的对话不该被磁盘变动杀死）。
+目录已失效的会话在界面上提前标出来。新建前的 `POST /workspaces/resolve` 仅解析目录，
+不会创建会话或切换焦点。创建时重新检查路径。空闲席位再次打开或接收消息也检查已记录的目录，
+避免直接命中内存而漏检。运行中的回合不会因探测结果被中断。
 
 **新会话 id 用原子占坑**：`web-<秒级时间戳>` 撞车就顺延 `-2`/`-3`…，判据同时看磁盘文件与
 内存里的 seat；真正防并发的是建立空文件时的 `exist_ok=False`（多 worker 各自独立内存、
@@ -754,12 +756,15 @@ user 角色以保住 system 前缀缓存；opencode 的 SystemContext 强调"不
 | 当前会话也纳入磁盘扫描（stat 缓存必失效） | 278 ms |
 | 改成按"事件条数"整表记忆化 | 120 ms |
 | 用 `session.events` 取增量（property 每次拷贝整个元组） | 20 ms |
-| 用 `session.workspace()` 判归属（反向全扫） | 10 ms |
+| 旧版 `session.workspace()` 判归属（反向全扫） | 10 ms |
 | **排除当前会话 + 增量游标（现在）** | **0.1~0.2 ms** |
 
-所以 `Session` 上有两个给增量用的访问器：`event_count`（O(1)）与 `events_since(i)`
-（只拷贝新增段）；`Session.events` / `Session.workspace()` 的 docstring 里都标了
-"O(n)，别放进每请求路径"。
+增量读取用 `event_count` 和 `events_since(i)`，只拷贝新增段。`Session.events` 在日志变更后
+首次读取仍会复制完整元组。追加与重放时为工作区、标题和状态栏常用事件建稀疏索引，
+单独累计用户发言数并保留最后一个请求头。`Session.workspace()` 和首条发言判断只需常数时间。
+`Session.request_messages(extra)` 从同一份投影生成模型请求所需的不可变元组，
+没有临时状态时省去一次完整列表复制，有额外状态时只在临时列表合并。当前会话的目录游标以会话对象为弱键，
+同一 ID 释放重开时重新计算，旧对象回收后释放对应游标。
 
 设计细节（清单字段、导航题生成、端到端验收口径）见
 [召回验收方法学](notes/implemented/testing/2026-09-19-context-recall-evaluation.md)；
@@ -830,7 +835,7 @@ DSH / PI / opencode / Codex 的对照见 [`prior-art.md`](prior-art.md) §11。
 | `web/` | Web 宿主（入口层）：`app.py` FastAPI 路由 + `init_web` + `main`；`state.py` `Seat`/`WebState`/`state`；`sessions.py` seat 生命周期 + 会话文件 + 审批钩子 + **每会话工作区**（解析、落 `session/workspace` 事件、从日志读回）；`titles.py` 自动会话标题；`payload.py` 纯函数投影（不依赖 FastAPI）。seat 化并发隔离（每 seat 一份 `args`，**只有 workspace 不同**）；事件透传 turn/step + turn_start/user_message（带 message_id/rpc_id）/queue_update 帧供前端投影；队列项操作 `POST /queue/update`；`POST /sessions/new` 可带 `{"workspace": "…"}` |
 | `app/compaction.py` | 上下文压缩引擎（四步事务 + checkpoint + 会话 token 累计账） |
 | `show_memory.py` | 教学脚本：重放日志展示"记忆 = 投影" |
-| `tests/` | 330 个测试，**按关注点分文件**（2026-09 从单文件 `test_demo.py` 拆出）：`test_values_session.py` 值/日志投影、`test_inbox.py` 队列、`test_prompt.py` 提示词、`test_llm.py` LLM 客户端/wire 格式、`test_loop.py` 框架循环（含运行时状态贡献者）、`test_tools.py` 工具、`test_todo.py`、`test_recovery.py` 自愈、`test_compaction.py` 压缩、`test_recall.py` 上下文召回（三层投影 + 两个工具 + 两轮审核回归）、`test_instructions.py` / `test_skills.py` 宿主直读、`test_web_search.py`、`test_web.py` Web 宿主（含每对话工作区）、`test_cli.py`；跨文件 helper 在 `conftest.py`；**`test_architecture.py`**（2 条：依赖方向 = 包结构——下层 import 上层当场红，白名单里的例外必须仍然真实存在，不许长僵尸）。4 条平台相关（Windows 建不了符号链接或 bash 时 skip） |
+| `tests/` | 373 个测试，**按关注点分文件**（2026-09 从单文件 `test_demo.py` 拆出）：`test_values_session.py` 值/日志投影、`test_inbox.py` 队列、`test_prompt.py` 提示词、`test_llm.py` LLM 客户端/wire 格式、`test_loop.py` 框架循环（含运行时状态贡献者）、`test_tools.py` 工具、`test_todo.py`、`test_recovery.py` 自愈、`test_compaction.py` 压缩、`test_recall.py` 上下文召回（三层投影 + 两个工具 + 两轮审核回归）、`test_instructions.py` / `test_skills.py` 宿主直读、`test_web_search.py`、`test_web.py` Web 宿主（含每对话工作区）、`test_cli.py`；跨文件 helper 在 `conftest.py`；**`test_architecture.py`**（2 条：依赖方向 = 包结构——下层 import 上层当场红，白名单里的例外必须仍然真实存在，不许长僵尸）。部分测试会按平台跳过 |
 
 ---
 

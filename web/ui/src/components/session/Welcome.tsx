@@ -1,3 +1,4 @@
+import { useRef } from 'react'
 import { useIsMobile } from '../../app/viewport.js'
 import { useTranslate } from '../../i18n/index.js'
 import { setDraftText, useDrafts } from '../../services/chat/drafts.js'
@@ -11,6 +12,7 @@ import styles from './Welcome.module.css'
 export const Welcome = () => {
   const t = useTranslate()
   const isMobile = useIsMobile()
+  const inputRef = useRef<HTMLTextAreaElement>(null)
   const fake = useChatStore((state) => state.meta?.fake)
   const hasDraft = useDrafts((state) => !!state.drafts.get(null)?.text)
   const prompts = fake
@@ -25,10 +27,13 @@ export const Welcome = () => {
       {isMobile ? <MobileHeader /> : null}
       <div className={styles.welcome}>
         <div className={styles.greeting}>{t('welcomeMessageChat250808')}</div>
-        <ChatInput sessionId={null} />
+        <ChatInput sessionId={null} inputRef={inputRef} />
         <div className={styles.prompts}>
           {!hasDraft && prompts.map(([label, text, Icon]) => (
-            <button type="button" key={label} onClick={() => setDraftText(null, text)}>
+            <button type="button" key={label} onClick={() => {
+              setDraftText(null, text)
+              inputRef.current?.focus()
+            }}>
               <Icon />{label}
             </button>
           ))}

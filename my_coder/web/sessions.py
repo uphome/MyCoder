@@ -9,7 +9,7 @@
 - **焦点切换**：`open_session` —— 设置"前端正在看哪个会话"的便捷别名，并组装该会话的
   完整响应（历史 / todo / 队列 / 上下文占用）。
 - **会话文件**：`scan_sessions`（列表快扫）/ `validate_sid`（防路径穿越）/
-  `append_title`（标题即日志投影，改任意会话都落它自己的日志）。
+  `append_open_title` / `append_cold_title`（标题即日志投影，改任意会话都落它自己的日志）。
 - **每会话审批钩子**：`approval_for` —— Web 版 approval，请求推到**提出它的那个会话**的
   SSE 流，等待表也在 seat 上（旧实现读全局 `_active_queue`，两会话并行时 A 的审批会
   推到 B 的流，这是被修掉的真实 bug）。
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import logging
 import os
 import threading
 import time
@@ -37,8 +38,10 @@ from ..state.recovery import repair_dangling_tool_calls
 from ..state.session import Session
 from ..tools.todo import fold_todos
 from ..values.persistence import LogVersion, scan_log
-from .payload import context_payload, history_payloads, queue_rows
+from .payload import context_payload, history_payloads, last_turn_issue, queue_rows
 from .state import Seat, state
+
+log = logging.getLogger(__name__)
 
 # 宿主最多常驻几个会话的 Seat（issue #46 ①）：超了先释放最久没用过的**空闲**席位。
 # 为什么要有上限：Seat 里是整份 Session（= 整份日志在内存里），而 Web 宿主会一直保留
@@ -161,11 +164,19 @@ def open_session_seat(sid: str, *, allow_missing: bool,
             raise HTTPException(404, f'session {sid!r} not found')
         with _registry_guard:
             seat = state.seats.get(sid)
-            if seat is not None:
-                if create_only:
-                    raise SessionIdInUse(sid)
-                if _has_workspace_selection(workspace):
-                    raise HTTPException(400, WORKSPACE_FIXED_MESSAGE)
+        if seat is not None:
+            if create_only:
+                raise SessionIdInUse(sid)
+            if _has_workspace_selection(workspace):
+                raise HTTPException(400, WORKSPACE_FIXED_MESSAGE)
+            # 会话仍在内存时，目录也可能已被移走。只在重新打开空闲会话时检查，
+            # 不打断已开始的任务。网络盘的 stat 不能持有所有会话共用的锁。
+            if (seat.is_idle() and not seat.args.workspace.is_dir()
+                    and _has_workspace_selection(seat.session.workspace())):
+                raise _workspace_gone(seat.args.workspace)
+        with _registry_guard:
+            # 检查期间另一会话可能触发了 LRU 释放，此时重新从日志创建。
+            if seat is not None and state.seats.get(sid) is seat:
                 seat.last_used = time.monotonic()
                 seat.evicted = []
                 if focus:
@@ -181,7 +192,7 @@ def _create_seat(sid: str, *, log_path: Path, create_only: bool,
     is_new = not log_path.exists()
     if is_new:
         # 先校验再建文件。目录无效时，列表中不能留下一个从未创建成功的空会话。
-        resolved = _resolve_seat_workspace(workspace=workspace, logged=None)
+        resolved = resolve_new_workspace(workspace)
         log_path.parent.mkdir(parents=True, exist_ok=True)
         try:
             log_path.touch(exist_ok=False)
@@ -206,7 +217,7 @@ def _create_seat(sid: str, *, log_path: Path, create_only: bool,
         print(f'[repair] session {sid}: {len(repaired)} dangling tool call(s) repaired',
               flush=True)
     if not is_new:
-        resolved = _resolve_seat_workspace(workspace=None, logged=session.workspace())
+        resolved = _resolve_seat_workspace(session.workspace())
     if is_new:
         # 空文件已在上面原子占坑时建好（列表可见、可切换——"会话存在 = 有文件"）
         # source 用**去掉空白后**是否还有内容来判断：前端清空输入框提交的空串等于"没选"，
@@ -329,8 +340,22 @@ def _args_for_workspace(workspace: Path) -> argparse.Namespace:
     return argparse.Namespace(**{**vars(state.args), 'workspace': workspace})
 
 
-def _resolve_seat_workspace(*, workspace: str | Path | None, logged: str | None) -> Path:
-    """定下这个会话的工作区：显式选择 → 日志记录 → 宿主默认。
+def _workspace_gone(path: Path) -> HTTPException:
+    return HTTPException(409, f"this session's workspace is gone: {path} — "
+                         "restore it, or start a new conversation in another workspace")
+
+
+def resolve_new_workspace(workspace: str | Path | None) -> Path:
+    """预检和创建共用同一条选择规则。预检不分配会话，创建时仍需重新检查。"""
+    assert state.args is not None
+    try:
+        return resolve_workspace(workspace, default=state.args.workspace)
+    except (ValueError, RuntimeError, OSError) as error:
+        raise HTTPException(400, str(error)) from error
+
+
+def _resolve_seat_workspace(logged: str | None) -> Path:
+    """恢复已有会话的工作区：日志记录 → 宿主默认。
 
     日志里记着的工作区**必须仍然存在**，否则响亮报错：静默回退到宿主默认会让工具
     指向另一个项目，而模型以为自己还在这个对话原来的目录里——那是"看起来正常、
@@ -341,24 +366,18 @@ def _resolve_seat_workspace(*, workspace: str | Path | None, logged: str | None)
     `normalize_recorded_workspace('   ')` 会把空白折叠成**进程 cwd**，于是"日志说了一个
     目录、工具却跑在 cwd"这种最坏的不一致就被静默放行了（review 逮到的正是这条）。
     """
-    assert state.args is not None
-    default = Path(state.args.workspace)
-    if _has_workspace_selection(workspace):
-        try:
-            return resolve_workspace(workspace, default=default)
-        except (ValueError, RuntimeError, OSError) as error:
-            raise HTTPException(400, str(error)) from error
     recorded_text = str(logged or '').strip()
     if recorded_text:
         # 日志里记的应该是绝对路径（我们自己写的），但手改过的日志可能有相对路径/`~`——
         # 走 `normalize_recorded_workspace`（**与列表同一处实现**，这条判据不写第二遍）
-        recorded = normalize_recorded_workspace(recorded_text)
+        try:
+            recorded = normalize_recorded_workspace(recorded_text)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise _workspace_gone(Path(recorded_text)) from error
         if not recorded.is_dir():
-            raise HTTPException(
-                409, f'this session\'s workspace is gone: {recorded} — '
-                     'restore it, or delete the session and start a new conversation')
+            raise _workspace_gone(recorded)
         return recorded
-    return resolve_workspace(None, default=default)
+    return resolve_new_workspace(None)
 
 
 def _focus(seat: Seat) -> None:
@@ -383,6 +402,7 @@ def session_snapshot(seat: Seat) -> dict:
         'activity': session_activity().get(seat.sid),
         'workspace': str(seat.args.workspace),     # 本会话的工作区（顶栏/相对路径显示用）
         'history': history_payloads(seat.session),
+        'last_issue': last_turn_issue(seat.session),
         'todos': fold_todos(seat.session) or [],   # 当前 todo 投影：切换会话时恢复 dock
         'queue': queue_rows(seat.agent),           # 待处理队列投影：切换会话时恢复队列区
         'context': context_payload(seat.session),  # 上下文占用：切换会话时恢复圆环
@@ -442,12 +462,12 @@ def append_auto_title_if_current(seat: Seat, title: str) -> None:
     with _registry_guard:
         if state.seats.get(seat.sid) is not seat:
             return
-        if any(event.type == 'session/title' for event in seat.session.events):
+        if seat.session.count_events('session/title'):
             return
         seat.session.append('session/title', {'title': title, 'source': 'auto'})
 
 
-def scan_sessions() -> list[dict]:
+def scan_sessions(*, only: set[str] | None = None) -> list[dict]:
     """扫描会话目录：id / 事件数 / 更新时间 / 标题 / 首条用户消息摘要 / 工作区 + 工作区是否还在。
 
     行扫描**不是这里写的**：`values/persistence.py` 的 `scan_log` 是唯一一份实现，
@@ -469,7 +489,12 @@ def scan_sessions() -> list[dict]:
     default_workspace = (str(Path(state.args.workspace).expanduser().resolve())
                          if state.args is not None else '')
     items: list[dict] = []
-    for path in sorted((state.sessions_dir or Path('.sessions')).glob('*.jsonl')):
+    # 同项目的会话往往很多。单次列表请求只解析、探测一次同一路径，
+    # 下次请求仍会检查目录是否被移走或恢复。
+    workspaces: dict[str, tuple[str, bool]] = {}
+    paths = (state.sessions_dir or Path('.sessions')).glob('*.jsonl')
+    # 先筛再排序，只以服务端列出的项目为准，不用查询参数构造文件路径。
+    for path in sorted(path for path in paths if only is None or path.stem in only):
         # 与召回共用扫描规则。按日志中的替换操作排除压缩点，标记只用于兼容旧记录。
         try:
             stat = path.stat()
@@ -478,17 +503,24 @@ def scan_sessions() -> list[dict]:
         except FileNotFoundError:
             # 列目录与读日志之间，另一个标签页可能已经删掉了这条会话。
             continue
+        except (OSError, UnicodeDecodeError) as error:
+            # 并发追加可能刚写到半行或半个字符。保留原文件，下次请求再试。
+            log.warning('暂时无法读取会话 %s，跳过该项：%s', path.name, error)
+            continue
         # 归一化走 `normalize_recorded_workspace`：列表与 seat 必须**同一条规则**
         # （否则"列表显示 rel-ws、工具在 <cwd>/rel-ws"这类不一致最难查）；解析失败
         # （坏路径/循环链接）就退回原字符串——列表只是信息，不该因一条坏记录整页报错。
         # 空白记录按"没记录"处理，与 seat 侧的判据一致（空白折叠成 cwd 是错的）
-        workspace = scan.workspace
-        if workspace:
+        if scan.workspace not in workspaces:
+            effective = scan.workspace or default_workspace
             try:
-                workspace = str(normalize_recorded_workspace(workspace))
-            except OSError:
-                pass
-        effective = workspace or default_workspace
+                if scan.workspace:
+                    effective = str(normalize_recorded_workspace(scan.workspace))
+                ok = bool(effective) and Path(effective).is_dir()
+            except (ValueError, RuntimeError, OSError):
+                ok = False
+            workspaces[scan.workspace] = effective, ok
+        effective, workspace_ok = workspaces[scan.workspace]
         items.append({
             'id': path.stem,
             'events': scan.events,
@@ -497,28 +529,33 @@ def scan_sessions() -> list[dict]:
             'title_source': scan.title_source or None,
             'summary': scan.title or scan.summary or '(empty)',  # 标题优先，摘要兜底
             'workspace': effective,                    # 没记录过 = 跟随宿主默认
-            'workspace_ok': Path(effective).is_dir() if effective else False,
+            'workspace_ok': workspace_ok,
         })
     items.sort(key=lambda item: item['updated'], reverse=True)
     return items
 
 
-def append_title(sid: str, title: str, source: str) -> None:
-    """往一个会话追加 session/title 事件（标题 = 日志投影，改完即落盘）。
+def append_open_title(sid: str, title: str) -> bool:
+    """常驻席位可能有监听器把事件推给 asyncio.Queue，追加必须留在事件循环。"""
+    with _registry_guard:
+        seat = state.seats.get(sid)
+        if seat is None:
+            return False
+        seat.session.append('session/title', {'title': title, 'source': 'user'})
+        return True
 
-    优先用该会话的 Seat（在跑/打开过的会话直接 append，不打断 agent）；
-    否则临时重放目标日志 + bind_store append（从列表里改没打开过的会话）。
-    """
+
+def append_cold_title(sid: str, title: str) -> bool:
+    """在线程池重放尚未打开的日志。若等待期间它已被打开，交回事件循环处理。"""
     with _lock_for(sid):
         with _registry_guard:
-            seat = state.seats.get(sid)
-            if seat is not None:
-                seat.session.append('session/title', {'title': title, 'source': source})
-                return
+            if sid in state.seats:
+                return False
         path = _session_path(sid)
         if not path.exists():
             raise HTTPException(404, f'session {sid!r} not found')
         # 只锁住这一条日志。重放时别的会话仍可切换或开始聊天。
         temp = Session.from_path(path, sid)
         temp.bind_store(path)
-        temp.append('session/title', {'title': title, 'source': source})
+        temp.append('session/title', {'title': title, 'source': 'user'})
+        return True

@@ -49,13 +49,34 @@
   }
 }
 
-.title {
+.withDetail {
+  height: 54px;
+}
+
+.labels {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
   flex: 1;
   min-width: 0;
+}
+
+.title, .detail {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
   line-height: 18px;
+}
+
+.detail {
+  color: var(--dsw-alias-label-secondary);
+  font-size: 12px;
+  line-height: 16px;
+}
+
+.draft {
+  color: var(--dsw-alias-brand-text);
+  font-weight: 500;
 }
 
 .activity {
@@ -94,6 +115,10 @@
     height: 44px;
     border-radius: 16px;
     font-size: 16px;
+  }
+
+  .withDetail {
+    height: 58px;
   }
 
   .select {

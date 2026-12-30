@@ -1,5 +1,5 @@
 import { isTranslationKey, translate } from '../../i18n/index.js'
-import { classifyStatus } from '../api/errors.js'
+import { classifyStatus } from '../api/status.js'
 import type { AssistantMessage } from './types.js'
 
 export type Notice = {
@@ -48,6 +48,9 @@ export const describeReply = (reply: AssistantMessage): Notice | null => {
   // 归档不带结构化错误，错误文案保存在模板中，仍按错误提示展示。
   if (reply.status === 'error' && template) {
     return { text: template }
+  }
+  if (reply.stopReason === 'max_tokens') {
+    return { text: translate('agentOutputLimit') }
   }
   if (reply.stopReason === 'refusal') {
     // 导入的拒绝回复优先展示归档中的模板，普通正文仍不可展示。

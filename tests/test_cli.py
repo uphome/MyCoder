@@ -9,7 +9,7 @@ import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
-from my_coder.app.factory import build_agent
+from my_coder.app.factory import build_agent, load_env, require_api_key
 from my_coder.app.ui import render_event
 from my_coder.capability.hooks import Hooks
 from my_coder.state.session import Session
@@ -21,6 +21,36 @@ from my_coder.values.messages import (
     new_event,
 )
 from my_coder.values.persistence import load_events
+
+
+def test_env_handles_windows_bom_quotes_and_existing_settings(tmp_path, monkeypatch):
+    """首行带 BOM 的配置要能读，终端里显式给出的变量仍然优先。"""
+    import os
+
+    # load_env 会直接写环境，先登记原值，保证初始没有密钥时也能在测试后清理。
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'before')
+    monkeypatch.delenv('DEEPSEEK_API_KEY')
+    monkeypatch.setenv('DEEPSEEK_BASE_URL', 'https://local.invalid')
+    path = tmp_path / '.env'
+    path.write_text('DEEPSEEK_API_KEY = "demo=token"\nDEEPSEEK_BASE_URL=ignored\n', encoding='utf-8-sig')
+    load_env(path)
+    assert require_api_key() == 'demo=token'
+    assert os.environ['DEEPSEEK_BASE_URL'] == 'https://local.invalid'
+
+
+async def test_missing_key_leaves_no_session(tmp_path, monkeypatch):
+    """用户修正配置后，同一条启动命令可以直接重试。"""
+    import pytest
+
+    from my_coder import cli, web
+
+    directory = tmp_path / 'sess'
+    monkeypatch.setenv('DEEPSEEK_API_KEY', '  ')
+    with pytest.raises(SystemExit, match=r'DEEPSEEK_API_KEY.*\.env.*--fake'):
+        web.init_web(tmp_path, sessions_dir=directory)
+    with pytest.raises(SystemExit, match=r'DEEPSEEK_API_KEY.*\.env.*--fake'):
+        await cli._prepare(SimpleNamespace(fake=False, sessions=directory, session='main'))
+    assert not directory.exists()
 
 
 def test_cli_repl_runs_multiple_turns(tmp_path):

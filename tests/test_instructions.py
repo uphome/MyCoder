@@ -329,9 +329,12 @@ def test_nested_instruction_files_are_listed_but_not_inlined(tmp_path):
     (tmp_path / 'web' / 'AGENTS.md').write_text('WEB_BODY_SHOULD_NOT_BE_INLINED', encoding='utf-8')
     (tmp_path / '.git').mkdir()
     (tmp_path / '.git' / 'AGENTS.md').write_text('GIT_BODY', encoding='utf-8')
+    dependency = tmp_path / 'web' / 'node_modules' / 'dependency'
+    dependency.mkdir(parents=True)
+    (dependency / 'CLAUDE.md').write_text('DEPENDENCY_BODY', encoding='utf-8')
 
     loader = InstructionLoader(tmp_path)
-    assert loader.nested == ('web/AGENTS.md',)                  # .git 被剪枝
+    assert loader.nested == ('web/AGENTS.md',)                  # .git 和依赖目录都被剪枝
     rendered = loader.render()
     assert 'web/AGENTS.md' in rendered
     assert 'WEB_BODY_SHOULD_NOT_BE_INLINED' not in rendered      # 只列路径

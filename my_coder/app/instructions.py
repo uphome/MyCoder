@@ -150,8 +150,8 @@ def scan_nested_instruction_files(workspace: Path) -> tuple[str, ...]:
     "这次渲染属于哪个回合"，见 `_refresh_nested`）。
 
     用 os.walk 而不是 rglob：可以**原地剪枝**，不下钻进隐藏目录/缓存/依赖——
-    rglob('**/AGENTS.md') 会先遍历整棵 node_modules 才轮到过滤。隐藏目录策略
-    与 glob 工具一致（`.` 开头或 `__pycache__`）。
+    rglob('**/AGENTS.md') 会先遍历整棵 node_modules 才轮到过滤。这里跳过隐藏目录、
+    Python 缓存和 node_modules，避免把依赖包自带的指令文件当作项目约定。
 
     已知简化：走不进去的子目录被 os.walk 静默跳过（只影响这一行清单提示，不影响
     根目录约定的注入；根目录候选的"读不到"三态另有交代）。
@@ -163,7 +163,7 @@ def scan_nested_instruction_files(workspace: Path) -> tuple[str, ...]:
     for dirpath, dirnames, filenames in os.walk(workspace):
         # 原地剪枝 + **排序**：os.walk 的目录顺序取决于文件系统，不排的话"提前
         # break 收前 N 条"在不同机器上会给出不同的子集——段字节不再可复现
-        dirnames[:] = sorted(d for d in dirnames if not (d.startswith('.') or d == '__pycache__'))
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith('.') and d not in ('__pycache__', 'node_modules'))
         rel_dir = Path(dirpath).relative_to(workspace)
         if rel_dir.parts:                      # 根目录那份由 files 承载，不进清单
             found.extend((rel_dir / name).as_posix() for name in sorted(names & set(filenames)))

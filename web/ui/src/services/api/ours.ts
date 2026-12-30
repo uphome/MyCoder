@@ -1,6 +1,6 @@
 import { readServerSentEvents } from './sse.js'
 import { translate } from '../../i18n/index.js'
-import { checkResponse, type Approval, type Context, type QueueItem, type Todo } from './mycoder.js'
+import { checkResponse, type Approval, type Context, type QueueItem, type Todo, type TurnOutcome } from './mycoder.js'
 import type { AgentTool, AgentToolResult } from '../chat/types.js'
 
 /** MyCoder 的模型上下文由会话日志重建，浏览器只提交本次输入和身份。 */
@@ -15,7 +15,7 @@ export type Frame =
   | ({ type: 'approval_request' } & Approval)
   | { type: 'todo_update'; todos: Todo[] }
   | { type: 'queue_update'; queue: QueueItem[] }
-  | { type: 'turn_end'; reason: string; context: Context | null; message?: string }
+  | ({ type: 'turn_end'; context: Context | null } & TurnOutcome)
 
 export async function* streamOurChat(
   sid: string,

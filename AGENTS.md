@@ -94,11 +94,11 @@ Windows 控制台是 GBK：用 `--no-capture-output`；`conda run -c` 不支持�
   `recovery.repair_dangling_tool_calls`；修复必须**写进日志**（`session/repaired` + is_error 合成结果），
   **禁止在请求构造时静默补占位消息**。见 `docs/architecture.md` §3.16。
 - **每对话一个工作区**：创建时定下、之后不可变（再给 workspace → 400）；写进日志
-  （`session/workspace` 痕迹事件，`Session.workspace()` 倒读）；按 seat 隔离（`Seat.args` 只换 workspace）；
+  （`session/workspace` 痕迹事件，`Session.workspace()` 取末条）；按 seat 隔离（`Seat.args` 只换 workspace）；
   旧会话跟随宿主默认且不改写；记录的工作区不存在了 → **409 + 明确原因，绝不静默回退**；
   判据落在"去掉空白后"的值上（空白 = 没记录过）；选择策略只校验"存在 + 是目录"。
 - **工作区指令文件的发现**：候选是根的 `AGENTS.md`/`CLAUDE.md`（正文注入 system 的 live 段），
-  子目录同名文件只列路径；**不向上发现**；探测是**三态**（确认有 / 确认没有 / **读不到**）——
+  子目录同名文件只列路径，跳过隐藏目录、`__pycache__` 和 `node_modules`。**不向上发现**。探测是**三态**（确认有 / 确认没有 / **读不到**）——
   **不要把"不知道"降级成"没有"**；符号链接越界不注入；输出可复现（`dirnames.sort()`）。
   见 `docs/prior-art.md` §9。
 - **按需技能（skill）**：`*.md` + frontmatter；bundled（随包）与 workspace 两个来源按名字合并，

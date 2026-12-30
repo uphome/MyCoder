@@ -79,6 +79,33 @@ def test_cached_access_is_flat_in_log_length():
     assert warm < cold, f'热读总耗时应小于单次冷读（cold={cold:.4f}s warm={warm:.4f}s）'
 
 
+def test_request_snapshot_survives_append_replace_and_replay():
+    """请求尾部只对该次调用有效。重放和替换都不能改变已冻结的快照。"""
+    session = Session(id='snapshot')
+    first = create_user_message([TextBlock(text='正文')])
+    extra = create_user_message([TextBlock(text='临时状态')])
+    compact = create_user_message([TextBlock(text='摘要')])
+    assert session.request_header() is None
+    event = session.append('user/message', first, surface_op='append')
+    session.append('request/header', {'model': 'first'})
+    tail = [extra]
+    snapshot = session.request_messages(tail)
+    tail.clear()
+    assert session.request_messages([]) == (first,)
+    assert session.derive_messages() == [first]
+    session.append('request/header', {'model': 'last'})
+    session.append('user/message', compact, surface_op='replace', shadowed=(event.seq, event.seq))
+    replayed = Session(id='replayed')
+    for entry in session.events:
+        replayed.adopt(entry)
+    for current in (session, replayed):
+        assert current.request_messages([]) == (compact,)
+        assert current.request_messages([extra]) == (compact, extra)
+        assert current.request_header() == {'model': 'last'}
+        assert current.count_events('user/message') == 2
+    assert snapshot == (first, extra)
+
+
 def test_derived_messages_and_usage_projections_refresh_incrementally():
     """高频请求投影缓存命中，追加新 surface/usage 后仍能立即看到新值。"""
     from my_coder.app.compaction import cache_hit_rate, estimate_context_tokens, session_token_totals
@@ -104,6 +131,9 @@ def test_derived_messages_and_usage_projections_refresh_incrementally():
         'cache_hit_tokens': 80, 'cache_miss_tokens': 20,
     }
     assert cache_hit_rate(session) == 0.8
+    totals = session.usage_totals()
+    totals.clear()
+    assert session.usage_totals()['input_tokens'] == 100
     assert estimate_context_tokens(session) == 100
 
     # 最新 assistant 没有 usage 时，当前上下文回退到字符估算，但历史总账保留。

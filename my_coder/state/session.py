@@ -77,9 +77,13 @@ class Session:
         # 普通请求前几乎总有新消息，整表失效的缓存很难命中。追加时只投影新增节点，
         # 压缩改变历史顺序才重建。列表只保存不可变消息的引用，读者拿独立副本。
         self._derived: list[Message] = []
-        # 仅索引状态栏反复查的稀疏事件，避免额外复制整份日志。
-        self._status_events: dict[str, list[SessionEvent]] = {
+        # 自动起名只问发言数，避免给每条用户消息再维护一份引用。
+        self._user_message_count = 0
+        self._last_request_header: SessionEvent | None = None
+        # 仅索引反复查询的稀疏事件。状态栏、标题和工作区读取共用这份投影。
+        self._indexed_events: dict[str, list[SessionEvent]] = {
             'todo/write': [], 'tool/background/start': [], 'tool/background/result': [],
+            'session/title': [], 'session/workspace': [],
         }
         # usage 账本在追加/重放时增量维护，避免每个 turn/end 重扫整份日志。
         self._usage_totals = {
@@ -158,10 +162,17 @@ class Session:
 
     def events_of_type(self, type_: str) -> tuple[SessionEvent, ...]:
         """按日志顺序读取同类事件，状态栏常用类型走稀疏索引。"""
-        indexed = self._status_events.get(type_)
+        indexed = self._indexed_events.get(type_)
         if indexed is not None:
             return tuple(indexed)
         return tuple(event for event in self._log if event.type == type_)
+
+    def count_events(self, type_: str) -> int:
+        """只问数量时不拷贝事件元组；和 events_of_type 一样，统计全量日志（含遮蔽事件）。"""
+        if type_ == 'user/message':
+            return self._user_message_count
+        indexed = self._indexed_events.get(type_)
+        return len(indexed) if indexed is not None else sum(e.type == type_ for e in self._log)
 
     @property
     def surface(self) -> tuple[int, ...]:
@@ -189,8 +200,11 @@ class Session:
         与 `assistant/reasoning`（思维链全文）保证——帧只是这些内容的"传输过程"，
         没有它不影响任何可重建事实（见 `docs/notes/implemented/…`）。
         """
+        if not self._stream_listeners:
+            return
         frame = StreamFrame(type=type_, data=data)
-        for listener in list(self._stream_listeners):
+        # 回调可能在处理当前帧时退订，仍按派发开始时的订阅顺序通知。
+        for listener in self._stream_listeners.copy():
             listener(frame)
 
     def bind_store(self, path):
@@ -232,7 +246,7 @@ class Session:
             self._sparse[event.seq] = event
         self._events_cache = None      # 缓存置脏（下一个读的人重建一次）
         self._apply_surface(event)
-        for listener in list(self._listeners):
+        for listener in self._listeners.copy():
             listener(event)
         return event
 
@@ -256,11 +270,16 @@ class Session:
         第二次压缩的区间会把范围里的无关节点误吞（演示见测试）。用两端 seq
         在 surface 中的索引定位连续段，就能正确处理嵌套/连续多次 replace。
         """
-        indexed = self._status_events.get(event.type)
-        if indexed is not None:
-            indexed.append(event)
-        if event.type == 'assistant/message':
+        if event.type == 'user/message':
+            self._user_message_count += 1
+        elif event.type == 'assistant/message':
             self._update_usage(event)
+        elif event.type == 'request/header':
+            self._last_request_header = event
+        else:
+            indexed = self._indexed_events.get(event.type)
+            if indexed is not None:
+                indexed.append(event)
         if event.surface_op == 'append':
             self._surface.append(event.seq)
             message = _visible_message(event)
@@ -310,11 +329,19 @@ class Session:
         """
         return self._derived.copy()
 
+    def request_messages(self, extra: list[Message]) -> tuple[Message, ...]:
+        """为单次模型请求冻结历史与临时状态，避免先复制整份历史再逐条扩容。
+
+        没有状态时直接生成元组。附加内容只进入临时列表，不污染日志投影，
+        因而并发读者和已经发出的请求都不会看到后续修改。
+        """
+        return tuple(self._derived + extra if extra else self._derived)
+
     def usage_totals(self) -> dict | None:
         """返回会话级 token 账的快照，追加事件时增量维护。"""
         if not self._saw_usage:
             return None
-        return dict(self._usage_totals)
+        return self._usage_totals.copy()
 
     def last_prompt_usage(self) -> dict | None:
         """返回最近一条 assistant/message 的 prompt usage 快照。"""
@@ -322,10 +349,8 @@ class Session:
 
     def request_header(self) -> dict | None:
         """最后一次请求配置快照——resume 时恢复"上次用什么模型"。"""
-        for event in reversed(self._log):
-            if event.type == 'request/header':
-                return cast(dict, event.data)
-        return None
+        header = self._last_request_header
+        return cast(dict, header.data) if header is not None else None
 
     def workspace(self) -> str | None:
         """本会话选定的工作区路径（最后一条 `session/workspace` 事件）。
@@ -337,12 +362,7 @@ class Session:
         注意它是**痕迹事件**：不进 `derive_messages`（不变式 ②），但随日志重放，
         所以换个进程、隔几天再打开，这个会话仍然回到自己的工作区。
 
-        **性能警告：它是 O(n) 的反向扫描**——会话里**没有**这条事件时（旧会话）
-        要把整个日志扫一遍，实测 20 万事件的会话 ~10 ms。所以别把它放进"每个请求都要
-        跑"的路径：运行时会话目录在那里踩过一次（见 `app/recall.py` 的增量游标，
-        它自己记工作区，不调这里）。
+        追加与重放共用稀疏索引。旧会话没有这条事件也能直接返回，避免反复扫描长日志。
         """
-        for event in reversed(self._log):
-            if event.type == 'session/workspace':
-                return cast(dict, event.data).get('workspace')
-        return None
+        entries = self._indexed_events['session/workspace']
+        return cast(dict, entries[-1].data).get('workspace') if entries else None

@@ -5,7 +5,7 @@ import { showToast } from '../../components/base/toastState.js'
 import * as api from '../api/mycoder.js'
 import { streamOurChat, type Frame } from '../api/ours.js'
 import { clearDraft, getDraft, setDraftText } from './drafts.js'
-import { projectFrames, projectHistory, userMessage } from './projection.js'
+import { projectFrames, projectHistory, turnNotice, userMessage } from './projection.js'
 import type { AssistantMessage } from './types.js'
 
 type Activity = api.Activity | 'done' | 'error'
@@ -101,7 +101,7 @@ const installSnapshot = (snapshot: api.Snapshot, summary: api.ChatSummary) => {
   const id = snapshot.id
   const session = projectHistory(snapshot, summary)
   const outcome = get().unread.get(id)
-  if (outcome?.status === 'error') {
+  if (outcome?.status === 'error' && !snapshot.last_issue) {
     session.messages.push(outcome.notice)
   }
   set((state) => ({
@@ -148,49 +148,114 @@ export const initChat = (): Promise<void> => {
 
 const owned = (state: ChatState, id: string) => Object.hasOwn(state.streaming, id) || state.compacting.includes(id)
 
+/** 合并被点名的摘要。等待网络期间的本地改名、删除和新请求优先，历史和草稿都留在本页。 */
+const mergeDirectory = (before: ChatState, ids: ReadonlySet<string>, rows: api.ChatSummary[]) => {
+  const previous = new Map(before.sessions.map((item) => [item.id, item]))
+  set((state) => {
+    const items = new Map(state.sessions.map((item) => [item.id, item]))
+    let sessionCache = state.sessionCache
+    let changed = false
+    for (const row of rows) {
+      const id = row.id
+      if (!ids.has(id) || items.get(id) !== previous.get(id) || deleting.has(id) || pendingTitles.has(id)
+        || owned(before, id) || owned(state, id)) {
+        continue
+      }
+      items.set(id, row)
+      changed = true
+      if (Object.hasOwn(sessionCache, id)) {
+        sessionCache = { ...sessionCache, [id]: { ...sessionCache[id], title: row.title, updatedAt: row.updatedAt } }
+      }
+    }
+    return changed
+      ? { sessions: [...items.values()].sort((a, b) => b.updatedAt - a.updatedAt), sessionCache }
+      : state
+  })
+}
+
+/** 观察页只读历史。正在切换时先等切换响应，避免慢到的旧投影抹掉新消息和审批。 */
+const refreshHistory = async (id: string, version: number) => {
+  const opening = sessionLoads.get(id)
+  if (opening) {
+    // 切换失败由选中会话的重试界面处理。未打开的会话无法通过 /history 恢复。
+    await opening.catch(() => undefined)
+  }
+  const selected = () => version === navigation && get().activeId === id
+    && !owned(get(), id) && !deleting.has(id)
+  const session = get().sessionCache[id]
+  if (!selected() || !session) {
+    return
+  }
+  // 切换响应可能显示空闲。历史就绪前继续允许编辑草稿，防止提交后丢掉另一页的消息。
+  if (!get().remote.has(id)) {
+    set((state) => ({ remote: new Map(state.remote).set(id, 'running') }))
+  }
+  const pending = get().remote
+  // 单独改名不改变消息，仍能把最新历史装到新标题下。
+  const unchanged = () => selected() && get().sessionCache[id]?.messages === session.messages
+  try {
+    const snapshot = await api.loadHistory(id)
+    const summary = get().sessions.find((item) => item.id === id)
+    if (summary && snapshot.id === id && unchanged()) {
+      installSnapshot(snapshot, summary)
+    }
+  } catch (error) {
+    if (!(error instanceof api.MyCoderApiError) || error.status !== 404) {
+      throw error
+    }
+    // 其他页面已删除会话，或宿主已释放它。重试只读接口无法重开，保留本页已有内容和草稿。
+    if (unchanged()) {
+      showToast({ key: 'agentReleased' })
+    }
+  } finally {
+    // 不清除后来由切换响应或新任务报告的忙态。
+    if (get().remote === pending) {
+      set({ remote: without(pending, id) })
+    }
+  }
+}
+
 /** 只观察其他页面。迟到的状态响应不能把本页刚结束的流误认成别处在运行。 */
-export const refreshActivity = async (finished: ReadonlySet<string> = new Set()) => {
-  const before = get()
+export const refreshActivity = async (
+  finished: ReadonlySet<string> = new Set(), renamed: ReadonlySet<string> = new Set()
+) => {
+  const id = get().activeId
   const version = navigation
+  // 短任务可能在第一次忙态检查之前就已结束。收到完成信号就保护本页的输入。
+  if (id && finished.has(id) && !get().remote.has(id) && !owned(get(), id) && !deleting.has(id)) {
+    set((state) => ({ remote: new Map(state.remote).set(id, 'running') }))
+  }
+  const before = get()
   const activities = await api.loadActivity()
   const current = get()
   if (current.remote !== before.remote) {
-    return
+    return false
   }
   const remote = new Map(Object.entries(activities).filter(([id]) =>
     !owned(before, id) && !owned(current, id) && !deleting.has(id)
   ))
-  set({ remote })
-
-  // 另一页刚创建的会话才需要补列表。常规状态检查不扫描磁盘上的全部日志。
-  const missing = new Set([...remote.keys(), ...finished])
+  // 运行状态轮询不读磁盘。仅在新建、完成或改名时核对相应会话的最新标题。
+  const missing = new Set(remote.keys())
   for (const item of current.sessions) {
     missing.delete(item.id)
   }
-  if (missing.size) {
-    const directory = await api.listSessions()
-    set((state) => {
-      const added = directory.filter((item) => missing.has(item.id) && !deleting.has(item.id)
-        && !state.sessions.some((existing) => existing.id === item.id))
-      return { sessions: [...added, ...state.sessions].sort((a, b) => b.updatedAt - a.updatedAt) }
-    })
+  const ids = new Set([...missing, ...finished, ...renamed])
+  const refreshId = id && before.remote.has(id) && !remote.has(id) && version === navigation
+    && !owned(current, id) && !deleting.has(id) && (current.sessionCache[id] || sessionLoads.has(id)) ? id : null
+  if (refreshId) {
+    remote.set(refreshId, 'running')
   }
-
-  // 观察页不接管 SSE，也不切宿主焦点。原流结束时只刷新仍在看的那份历史。
-  const id = before.activeId
-  if (!id || (!before.remote.has(id) && !finished.has(id)) || remote.has(id) || owned(before, id)) {
-    return
-  }
-  const unchanged = () => navigation === version && !owned(get(), id) && !get().remote.has(id)
-    && !deleting.has(id) && get().sessionCache[id] === before.sessionCache[id]
-  if (!unchanged()) {
-    return
-  }
-  const snapshot = await api.loadHistory(id)
-  const summary = get().sessions.find((item) => item.id === id)
-  if (summary && snapshot.id === id && unchanged()) {
-    installSnapshot(snapshot, summary)
-  }
+  set({ remote })
+  // 摘要与历史各自写回，任何一方失败都不能丢弃另一方已成功的结果。
+  const [directory, history] = await Promise.allSettled([
+    api.listSessions(ids).then((rows) => {
+      if (rows.length) {
+        mergeDirectory(before, ids, rows)
+      }
+    }),
+    refreshId ? refreshHistory(refreshId, version) : null,
+  ])
+  return directory.status === 'fulfilled' && history.status === 'fulfilled'
 }
 
 /** 跨页只广播变更信号，正文、工具参数和审批凭据留在原页。隐藏页暂停，空闲时不轮询。 */
@@ -200,6 +265,8 @@ export const watchSessionActivity = () => {
   let checking = false
   let again = false
   const finished = new Set<string>()
+  const renamed = new Set<string>()
+  let failures = 0
   const schedule = (delay: number) => {
     window.clearTimeout(timer)
     if (!closed && !document.hidden) {
@@ -213,15 +280,29 @@ export const watchSessionActivity = () => {
     }
     checking = true
     const changed = new Set(finished)
+    const titles = new Set(renamed)
     finished.clear()
+    renamed.clear()
+    let applied = false
+    const active = get().activeId
+    const observing = active && get().remote.has(active)
     try {
-      await refreshActivity(changed)
+      applied = await refreshActivity(changed, titles)
     } catch {
       // 观察是辅助功能。短暂离线时保留上一次忙态，不能因此中断本页的正常聊天。
     } finally {
       checking = false
-      if (again || finished.size || get().remote.size) {
-        schedule(again || finished.size ? 0 : 2000)
+      if (!applied) {
+        // 状态请求能成功、随后的历史请求仍可能失败。保留信号，退避后再试。
+        changed.forEach((id) => finished.add(id))
+        titles.forEach((id) => renamed.add(id))
+        if (active && observing && !get().remote.has(active)) {
+          finished.add(active)
+        }
+      }
+      failures = applied ? 0 : Math.min(failures + 1, 5)
+      if (again || finished.size || renamed.size || get().remote.size) {
+        schedule(again ? 0 : failures ? 1000 * 2 ** failures : finished.size || renamed.size ? 0 : 2000)
       }
       again = false
     }
@@ -232,6 +313,8 @@ export const watchSessionActivity = () => {
     channel.onmessage = ({ data }) => {
       if (typeof data?.id === 'string' && data.phase === 'finished') {
         finished.add(data.id)
+      } else if (typeof data?.id === 'string' && data.phase === 'renamed') {
+        renamed.add(data.id)
       }
       schedule(80)
     }
@@ -296,14 +379,15 @@ export const selectSession = (id: string) => {
       }
     })
   }
+  const waiting = () => version === navigation && !owned(get(), id) && !Object.hasOwn(get().sessionCache, id)
   void load.then((snapshot) => {
     const summary = get().sessions.find((item) => item.id === id)
-    if (version !== navigation || !summary || snapshot.id !== id) {
+    if (!waiting() || !summary || snapshot.id !== id) {
       return
     }
     installSnapshot(snapshot, summary)
   }).catch((error: unknown) => {
-    if (version === navigation) {
+    if (waiting()) {
       set({ loadError: describe(error) })
     }
   })
@@ -322,6 +406,7 @@ export const renameSession = (id: string, title: string) => {
         .sort((a, b) => b.updatedAt - a.updatedAt),
     }))
     update(id, (session) => ({ ...session, title: result.title, updatedAt }))
+    channel?.postMessage({ id, phase: 'renamed' })
   }).catch((error: unknown) => showToast(describe(error)))
     .finally(() => {
       if (pendingTitles.get(id) === task) {
@@ -381,6 +466,7 @@ const runStream = async (id: string, message: string) => {
     messages: [...session.messages, userMessage(requestId, message, now)],
   }))
   let accepted = false
+  let failure: AssistantMessage | undefined
   let outcome: Outcome = { status: 'done' }
   let frames: Frame[] = []
   let frameId = 0
@@ -409,6 +495,7 @@ const runStream = async (id: string, message: string) => {
         frameId ||= requestAnimationFrame(flush)
       }
       if (frame.type === 'turn_end' && (frame.reason === 'error' || frame.reason === 'blocked')) {
+        failure = turnNotice(createId(), frame, Date.now())
         throw new Error(frame.message || translate('agentFailed'))
       }
     }
@@ -420,7 +507,7 @@ const runStream = async (id: string, message: string) => {
       setDraftText(id, [message, getDraft(id).text].filter(Boolean).join('\n'))
     }
     if (!controller.signal.aborted) {
-      const notice: AssistantMessage = {
+      const notice: AssistantMessage = failure ?? {
         id: createId(), role: 'assistant', model: null, prefix: false, createdAt: Date.now(),
         blocks: [], status: 'error', error: { kind: 'protocol', message: describe(error) },
       }
@@ -449,7 +536,8 @@ const runStream = async (id: string, message: string) => {
 }
 
 export const sendMessage = async (target: string | null) => {
-  const text = getDraft(target).text.trim()
+  const submitted = getDraft(target)
+  const text = submitted.text.trim()
   if (!text || target !== get().activeId || !get().ready) {
     return
   }
@@ -494,7 +582,10 @@ export const sendMessage = async (target: string | null) => {
       set({ creating: false })
     }
   }
-  clearDraft(target)
+  // 创建期间可能已切走并另写了新草稿。只清除这次实际提交的那一份。
+  if (getDraft(target) === submitted) {
+    clearDraft(target)
+  }
   void runStream(id, text)
 }
 

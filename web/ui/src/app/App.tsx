@@ -1,6 +1,6 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useTranslate } from '../i18n/index.js'
-import { useSettings } from '../services/settings.js'
+import { setSiderCollapsed, useSettings } from '../services/settings.js'
 import { useIsMobile, useMobileViewport, usePreventPageScroll } from './viewport.js'
 import {
   initChat,
@@ -17,7 +17,7 @@ import { SettingsDialog } from '../components/settings/SettingsDialog.js'
 import { Toast } from '../components/base/Toast.js'
 import { Button } from '../components/base/Button.js'
 import { CollapsedSider } from '../components/sider/CollapsedSider.js'
-import { closeMobileSider } from '../components/sider/mobileSiderState.js'
+import { closeMobileSider, openMobileSider } from '../components/sider/mobileSiderState.js'
 import { MobileSider, Sider } from '../components/sider/Sider.js'
 import styles from './App.module.css'
 
@@ -40,12 +40,44 @@ export const App = () => {
     state.activeId === null ? false : Object.hasOwn(state.streaming, state.activeId)
   )
   const activeId = useChatStore((state) => state.activeId)
+  const searchRef = useRef<HTMLInputElement>(null)
 
   usePreventPageScroll(isMobile)
 
   useEffect(() => {
     document.documentElement.lang = locale
   }, [locale])
+
+  useEffect(() => {
+    document.title = session?.title ? session.title + ' · MyCoder' : 'MyCoder'
+  }, [session?.title])
+
+  useEffect(() => {
+    let frame = 0
+    const search = (event: KeyboardEvent) => {
+      if (!(event.ctrlKey || event.metaKey) || event.key.toLowerCase() !== 'k'
+        || event.shiftKey || event.altKey || event.isComposing || event.defaultPrevented
+        || document.querySelector('[aria-modal="true"]')) {
+        return
+      }
+      event.preventDefault()
+      if (isMobile) {
+        openMobileSider()
+      } else if (useSettings.getState().siderCollapsed) {
+        setSiderCollapsed(false)
+      }
+      // 抽屉和折叠侧栏要到下一次渲染才有输入框。
+      frame = requestAnimationFrame(() => {
+        searchRef.current?.focus()
+        searchRef.current?.select()
+      })
+    }
+    document.addEventListener('keydown', search)
+    return () => {
+      cancelAnimationFrame(frame)
+      document.removeEventListener('keydown', search)
+    }
+  }, [isMobile])
 
   // 搜索结果面板只属于当前会话
   useEffect(closeSearchPanel, [activeId])
@@ -61,7 +93,7 @@ export const App = () => {
   return (
     <>
       <div ref={frameRef} className={styles.frame}>
-        {isMobile ? <MobileSider /> : siderCollapsed ? null : <Sider />}
+        {isMobile ? <MobileSider searchRef={searchRef} /> : siderCollapsed ? null : <Sider searchRef={searchRef} />}
         <main className={styles.main}>
           <div className={styles.content}>
             {siderCollapsed ? <CollapsedSider /> : null}

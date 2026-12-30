@@ -37,6 +37,7 @@ import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 from ..state.session import Session
 from ..values.messages import Message, TextBlock, ToolCallBlock, ToolResultBlock
@@ -96,7 +97,6 @@ _SCAN_CACHE: dict[tuple[Path, str], tuple[LogVersion, SessionRow]] = {}
 @dataclass
 class _LiveCounter:
     """当前会话的**增量**目录账（事件只追加，所以游标只前进）。"""
-    session_id: str = ''
     indexed: int = 0
     user_messages: int = 0
     turns: int = 0
@@ -106,8 +106,8 @@ class _LiveCounter:
     workspace: str = ''
 
 
-# 按**会话对象身份**记增量账（同一个 agent 的会话对象是长命的；换了对象就重建）
-_LIVE_CACHE: dict[int, _LiveCounter] = {}
+# 同一个 sid 可以释放后重新打开。用弱引用区分新旧会话，旧会话被回收时同步释放目录游标。
+_LIVE_CACHE: WeakKeyDictionary[Session, _LiveCounter] = WeakKeyDictionary()
 
 
 def _scan_one(path: Path, default_workspace: str) -> SessionRow:
@@ -549,21 +549,13 @@ def row_from_session(session: Session, default_workspace: str = '',
     而增量只走新事件（稳态≈0）。
     做法：按会话对象记一个游标 `indexed`，只处理 `events[indexed:]`，把用户话数 /
     回合数 / 压缩数 / 标题 / 首个用户话 / 工作区累加进去。事件只追加，所以游标只前进。
-    （`session.workspace()` 是**反向全扫**，在"没有这条事件的旧会话"上等于每请求一次
-    全遍历——所以工作区也在增量游标里记，不调它。）
+    工作区路径也只在读到对应事件时归一化，避免每次请求都做路径解析。
     """
-    key = id(session)
-    counter = _LIVE_CACHE.get(key)
+    counter = _LIVE_CACHE.get(session)
     total = session.event_count
-    # `id()` 会在对象被回收后**被复用**，所以光比对 id 会撞车：一个已死会话的游标
-    # 被记在新会话名下 → 新会话的目录行凭空继承别人的用户话数/回合数。存下 `session.id`
-    # 做身份核对，对不上就重建。
-    # （`counter.indexed > total` 是另一条独立的防护：日志本该只追加，真变短了说明
-    #  重放/换文件之类的意外——游标越界时必须重建，不能拿着它去切片。）
-    if (counter is None or counter.session_id != session.id
-            or counter.indexed > total):
-        counter = _LiveCounter(session_id=session.id)
-        _LIVE_CACHE[key] = counter
+    if counter is None or counter.indexed > total:
+        counter = _LiveCounter()
+        _LIVE_CACHE[session] = counter
     # `events_since` 只拷贝新增段；**不能**用 `session.events`——那个 property 每次
     # 访问都拷贝整个元组，在 20 万事件的会话上就是 ~20 ms/请求（实测踩到过）
     for event in session.events_since(counter.indexed):
@@ -615,8 +607,7 @@ def session_index_text(session: Session, sessions_dir: Path, default_workspace: 
     current_row = row_from_session(session, default_workspace)
     rows = list(scan_sessions(sessions_dir, default_workspace, exclude=session.id))
     rows.append(current_row)
-    # 用 `current_row.workspace`（增量游标里记着，O(1)）而不是 `session.workspace()`：
-    # 后者是**反向全扫**，在没有那条事件的旧会话上等于每请求扫完整个日志（实测 ~10 ms）
+    # 目录游标已完成工作区归一化，直接使用它得到的绝对路径。
     return render_session_index(
         rows, current_id=session.id, workspace=current_row.workspace, limit=limit,
         hint=hint,

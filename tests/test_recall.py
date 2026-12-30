@@ -644,15 +644,24 @@ async def test_recall_tools_reject_mistyped_arguments(tmp_path):
 
 
 def test_live_counter_is_discarded_when_the_object_id_is_reused():
-    """缺陷：`_LIVE_CACHE` 只按 `id(session)` 记，而 `id()` 在对象回收后**会被复用**
-    ——一个已死会话的增量游标会被记到新会话名下，新会话的目录行凭空继承别人的计数。"""
+    """释放重开同一 sid 也不能继承上一份增量游标，旧对象销毁后缓存应同步释放。"""
+    import gc
+    import weakref
+
     from my_coder.app import recall as recall_module
 
+    old = Session(id='reused')
+    old.append('session/title', {'title': '旧标题', 'source': 'user'})
+    assert row_from_session(old).title == '旧标题'
+    counter = weakref.ref(recall_module._LIVE_CACHE[old])
     session = _compacted_session('reused')
-    recall_module._LIVE_CACHE[id(session)] = recall_module._LiveCounter(
-        session_id='someone-else', indexed=0, user_messages=99, turns=7)
     row = row_from_session(session, default_workspace='')
-    assert (row.user_messages, row.turns) == (3, 2), '身份对不上的游标必须重建'
+    assert (row.user_messages, row.turns) == (3, 2)
+    assert row.title != '旧标题'
+    del old
+    gc.collect()
+    assert counter() is None
+    assert session in recall_module._LIVE_CACHE
 
 
 @pytest.mark.asyncio

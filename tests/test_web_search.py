@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import traceback
 
 import httpx
 import pytest
@@ -225,6 +226,30 @@ async def test_web_search_backend_request_shape_and_failures(monkeypatch):
         await ws.deepseek_search_backend(
             'q', 3, transport=httpx.MockTransport(lambda r: httpx.Response(200, text='not json')), api_key='k')
     assert excinfo.value.code == 'WEB_PROVIDER_ERROR'
+
+
+@pytest.mark.parametrize('mode', ['transport', 'json', 'raw'])
+async def test_web_search_provider_error_redacts_key_before_truncation(mode):
+    """错误要作为工具结果回传给模型，密钥不能进入正文或日志中的异常链。"""
+    from my_coder.tools import web_search as ws
+
+    def fail(request):
+        key = request.headers['x-api-key']
+        if mode == 'transport':
+            raise httpx.LocalProtocolError('Illegal header value ' + key)
+        if mode == 'json':
+            return httpx.Response(401, json={'error': {'message': 'Invalid key ' + key}})
+        return httpx.Response(401, text='x' * 193 + key)
+
+    # traceback 包含调用处的源码行，因此测试凭据像实际使用时一样由变量传入。
+    token = 'secret-token'
+    with pytest.raises(ws.WebSearchError) as excinfo:
+        await ws.deepseek_search_backend('q', transport=httpx.MockTransport(fail), api_key=token)
+    assert 'secret' not in excinfo.value.message
+    assert 'secret' not in ''.join(traceback.format_exception(excinfo.value))
+    if mode != 'transport':
+        assert '401' in excinfo.value.message
+        assert '***' in excinfo.value.message
 
 
 def test_web_search_query_validation():

@@ -4,7 +4,7 @@ import { setImmediate } from 'node:timers/promises'
 import { getDraft, setDraftText, useDrafts } from '../src/services/chat/drafts.ts'
 import {
   backgroundActivity, changeQueue, compact, newChat, refreshActivity, removeSession,
-  selectSession, sendMessage, sessionActivity, stopReply, useChatStore,
+  renameSession, selectSession, sendMessage, sessionActivity, stopReply, useChatStore, watchSessionActivity,
 } from '../src/services/chat/store.ts'
 
 const summary = (id) => ({
@@ -18,6 +18,9 @@ const state = useChatStore.getState
 
 // 使用真实 Zustand 状态和 Fetch 响应。网络完成顺序由测试控制，不靠定时器猜竞态窗口。
 const prepare = (t) => {
+  // Node 按登记顺序执行 after。监听器要在 window 和 document 被还原之前解绑。
+  const cleanup = []
+  t.after(() => cleanup.forEach((dispose) => dispose()))
   const browser = {
     document: { hidden: true },
     window: { setTimeout: () => 0, clearTimeout: () => {} },
@@ -40,6 +43,7 @@ const prepare = (t) => {
     streaming: {}, compacting: [], creating: false, sessionCache: { a: session('a') },
     unread: new Map(), remote: new Map(),
   })
+  return cleanup
 }
 
 test('快速切换时较慢的旧响应不能覆盖当前会话或重新填充缓存', async (t) => {
@@ -305,4 +309,254 @@ test('观察时切走，晚到的自动刷新不能修改焦点或复活旧缓�
   await refreshing
   assert.equal(state().activeId, null)
   assert.deepEqual(state().sessionCache, {})
+})
+
+const directoryRow = (id, title) => ({
+  id, title, workspace: '/work/' + id, workspace_ok: true, updated: 200,
+})
+
+test('跨页完成同步标题和历史，改名只拉摘要且保留当前草稿', async (t) => {
+  prepare(t)
+  const calls = []
+  let title = '后台任务'
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url)
+    if (url === '/sessions/activity') {
+      return Response.json({})
+    }
+    if (url === '/sessions?sid=a') {
+      return Response.json([directoryRow('a', title)])
+    }
+    assert.equal(url, '/history?sid=a')
+    return Response.json({ ...snapshot('a'), history: [{ role: 'user', text: '原页输入' }] })
+  })
+  setDraftText('a', '草稿')
+  await refreshActivity(new Set(['a']))
+  const messages = state().sessionCache.a.messages
+  assert.equal(state().sessionCache.a.title, '后台任务')
+  assert.equal(messages[0].content, '原页输入')
+  title = '改名后'
+  calls.length = 0
+  await refreshActivity(new Set(), new Set(['a']))
+  assert.deepEqual(calls, ['/sessions/activity', '/sessions?sid=a'])
+  assert.equal(state().sessionCache.a.title, title)
+  assert.equal(state().sessions[0].title, title)
+  assert.equal(state().sessionCache.a.messages, messages)
+  assert.equal(getDraft('a').text, '草稿')
+})
+
+test('慢到的跨页标题不能覆盖本页刚确认的改名', async (t) => {
+  prepare(t)
+  const delayed = Promise.withResolvers()
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === '/sessions/activity') {
+      return Response.json({})
+    }
+    if (url === '/sessions/a/title') {
+      return Response.json({ title: '本页新标题' })
+    }
+    assert.equal(url, '/sessions?sid=a')
+    return delayed.promise
+  })
+  const refreshing = refreshActivity(new Set(), new Set(['a']))
+  await setImmediate()
+  renameSession('a', '本页新标题')
+  await setImmediate()
+  delayed.resolve(Response.json([directoryRow('a', '在途旧标题')]))
+  await refreshing
+  assert.equal(state().sessionCache.a.title, '本页新标题')
+  assert.equal(state().sessions[0].title, '本页新标题')
+})
+
+// 把跨页通知、轮询和普通的提示消失计时分开。每次手动触发一个真实的观察任务。
+const observeActivity = (t, cleanup) => {
+  document.hidden = false
+  const listeners = { addEventListener() {}, removeEventListener() {} }
+  Object.assign(document, listeners)
+  let next = 0
+  const timers = new Map()
+  Object.assign(window, listeners, {
+    setTimeout(callback, ms) { timers.set(++next, { callback, ms }); return next },
+    clearTimeout(id) { timers.delete(id) },
+  })
+  const before = globalThis.BroadcastChannel
+  let channel
+  globalThis.BroadcastChannel = class {
+    constructor() { channel = this }
+    postMessage() {}
+    close() {}
+  }
+  t.after(() => { globalThis.BroadcastChannel = before })
+  cleanup.push(watchSessionActivity())
+  const tasks = () => [...timers].filter(([, { callback }]) => callback.constructor.name === 'AsyncFunction')
+  return {
+    notify: (id, phase) => channel.onmessage({ data: { id, phase } }),
+    delays: () => tasks().map(([, { ms }]) => ms),
+    tick() {
+      assert.equal(tasks().length, 1)
+      const [id, { callback }] = tasks()[0]
+      timers.delete(id)
+      return callback()
+    },
+  }
+}
+
+test('跨页完成时短暂离线，退避重试成功后停止轮询', async (t) => {
+  const cleanup = prepare(t)
+  let attempts = 0
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    if (url === '/sessions/activity') {
+      return Response.json({})
+    }
+    if (url === '/sessions?sid=a') {
+      return Response.json([directoryRow('a', '已恢复')])
+    }
+    assert.equal(url, '/history?sid=a')
+    if (++attempts === 1) {
+      throw new Error('offline')
+    }
+    return Response.json({ ...snapshot('a'), history: [{ role: 'user', text: '重试后' }] })
+  })
+  const observer = observeActivity(t, cleanup)
+  observer.notify('a', 'finished')
+  await observer.tick()
+  assert.ok(observer.delays()[0] >= 2000)
+  await observer.tick()
+  assert.equal(attempts, 2)
+  assert.deepEqual(observer.delays(), [])
+  assert.equal(state().sessionCache.a.messages[0].content, '重试后')
+})
+
+test('已释放会话的历史 404 不重试，同批改名照常更新，草稿和原消息保留', async (t) => {
+  const cleanup = prepare(t)
+  const original = state().sessionCache.a.messages
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url)
+    if (url === '/sessions/activity') {
+      return Response.json({})
+    }
+    if (url === '/sessions?sid=a&sid=b') {
+      return Response.json([directoryRow('b', '另一个会话的新标题')])
+    }
+    return Response.json({ detail: 'not open' }, { status: 404 })
+  })
+  setDraftText('a', '保留这段')
+  const observer = observeActivity(t, cleanup)
+  observer.notify('a', 'finished')
+  observer.notify('b', 'renamed')
+  await observer.tick()
+  assert.deepEqual(calls, ['/sessions/activity', '/sessions?sid=a&sid=b', '/history?sid=a'])
+  assert.equal(state().sessions.find(({ id }) => id === 'b').title, '另一个会话的新标题')
+  assert.equal(state().remote.size, 0)
+  assert.equal(state().sessionCache.a.messages, original)
+  assert.equal(getDraft('a').text, '保留这段')
+  assert.deepEqual(observer.delays(), [])
+})
+
+test('跨页历史就绪前保留忙态，期间仍能改名和编辑草稿', async (t) => {
+  prepare(t)
+  const delayed = Promise.withResolvers()
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url)
+    if (url === '/sessions/activity') {
+      return Response.json({})
+    }
+    if (url === '/sessions/a/title') {
+      return Response.json({ title: '本页改名' })
+    }
+    if (url === '/history?sid=a') {
+      return delayed.promise
+    }
+    throw new Error('不应提交 ' + url)
+  })
+  useChatStore.setState({ remote: new Map([['a', 'approval']]) })
+  const refreshing = refreshActivity()
+  await setImmediate()
+  assert.equal(sessionActivity(state(), 'a'), 'running')
+  setDraftText('a', '我在写')
+  await sendMessage('a')
+  renameSession('a', '本页改名')
+  await setImmediate()
+  setDraftText('a', '我在写第二句')
+  delayed.resolve(Response.json({ ...snapshot('a'), history: [{ role: 'user', text: '来自另一个标签页' }] }))
+  await refreshing
+  assert.deepEqual(calls, ['/sessions/activity', '/history?sid=a', '/sessions/a/title'])
+  assert.equal(sessionActivity(state(), 'a'), undefined)
+  assert.equal(state().sessionCache.a.title, '本页改名')
+  assert.equal(state().sessionCache.a.messages[0].content, '来自另一个标签页')
+  assert.equal(getDraft('a').text, '我在写第二句')
+})
+
+test('切换还没完成就收到跨页完成，旧切换不能抹掉新历史或本页审批', async (t) => {
+  prepare(t)
+  const opening = Promise.withResolvers()
+  const history = Promise.withResolvers()
+  const calls = []
+  const fetch = t.mock.method(globalThis, 'fetch', async (url) => {
+    calls.push(url)
+    if (url === '/sessions/b/switch') {
+      return opening.promise
+    }
+    if (url === '/sessions/activity') {
+      return Response.json({})
+    }
+    if (url === '/sessions?sid=b') {
+      return Response.json([directoryRow('b', '另一页的标题')])
+    }
+    return history.promise
+  })
+  selectSession('b')
+  const refreshing = refreshActivity(new Set(['b']))
+  await setImmediate()
+  assert.deepEqual(calls, ['/sessions/b/switch', '/sessions/activity', '/sessions?sid=b'])
+  assert.equal(state().sessions[0].title, '另一页的标题')
+  opening.resolve(Response.json({ ...snapshot('b'), history: [{ role: 'user', text: '旧消息' }] }))
+  await setImmediate()
+  assert.equal(calls.at(-1), '/history?sid=b')
+  setDraftText('b', '本页输入')
+  await sendMessage('b')
+  assert.equal(getDraft('b').text, '本页输入')
+  history.resolve(Response.json({ ...snapshot('b'), history: [{ role: 'user', text: '另一页已完成' }] }))
+  await refreshing
+  fetch.mock.restore()
+  const { streams } = interactiveStreams(t)
+  await sendMessage('b')
+  streams.get('b').emit({ type: 'approval_request', id: 'keep', name: 'edit', arguments: {} })
+  await setImmediate()
+  assert.equal(state().sessionCache.b.messages[0].content, '另一页已完成')
+  assert.equal(state().sessionCache.b.messages[1].content, '本页输入')
+  assert.equal(state().sessionCache.b.approvals[0].id, 'keep')
+  assert.equal(sessionActivity(state(), 'b'), 'approval')
+  streams.get('b').finish('completed')
+  await setImmediate()
+})
+
+test('慢创建返回时只发送旧草稿，不清空另写的新内容', async (t) => {
+  prepare(t)
+  newChat()
+  const delayed = Promise.withResolvers()
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    if (url === '/sessions/new') {
+      return delayed.promise
+    }
+    assert.equal(url, '/chat')
+    const { message, request_id } = JSON.parse(options.body)
+    assert.equal(message, '先发送')
+    const frames = [
+      { type: 'user_message', rpc_id: request_id, text: message },
+      { type: 'turn_end', reason: 'error', http_status: 401, code: 'HTTP_ERROR', message: 'invalid' },
+    ]
+    return new Response(frames.map((f) => 'data: ' + JSON.stringify(f) + '\n\n').join(''),
+      { headers: { 'Content-Type': 'text/event-stream' } })
+  })
+  setDraftText(null, '先发送')
+  const pending = sendMessage(null)
+  setDraftText(null, '下一份草稿')
+  delayed.resolve(Response.json(snapshot('c')))
+  await pending
+  await setImmediate()
+  assert.equal(getDraft(null).text, '下一份草稿')
+  assert.equal(state().sessionCache.c.messages.at(-1).error.status, 401)
 })

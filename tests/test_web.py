@@ -67,6 +67,49 @@ def test_web_chat_streams_events(tmp_path, capsys):
     assert capsys.readouterr().out == ''
 
 
+def test_web_reopens_last_error_without_adding_a_model_message(tmp_path):
+    """刷新和切换都保留相同的失败原因；下一轮启动后不再误报上轮的错误。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+    from my_coder.capability.llm import LlmError
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    client = TestClient(web.app)
+
+    class ErrorLlm:
+        async def stream(self, request, signal=None):
+            yield StreamChunk(text='还没写完')
+            raise LlmError('HTTP_ERROR', '模型限流', http_status=429)
+
+    web.state.agent.llm = ErrorLlm()
+    response = client.post('/chat', json={'message': '测试失败提示'})
+    frames = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith('data: ')]
+    expected = {'reason': 'error', 'code': 'HTTP_ERROR', 'message': '模型限流', 'http_status': 429}
+    assert frames[-1] == {'type': 'turn_end', **expected, 'context': frames[-1]['context']}
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    snapshot = client.post('/sessions/web/switch').json()
+    assert snapshot['last_issue'] == expected
+    assert [item['role'] for item in snapshot['history']] == ['user']
+    web.state.session.append('turn/start', {'turn': 2})
+    assert client.get('/history').json()['last_issue'] is None
+    web.state.session.append('turn/end', {'turn': 2, 'reason': 'max-tokens'})
+    assert client.get('/history').json()['last_issue'] == {'reason': 'max-tokens'}
+
+
+def test_web_old_provider_errors_expose_only_the_status():
+    """旧版日志里的错误响应可能包含请求头，重放只返回识别错误所需的字段。"""
+    from my_coder.web.payload import last_turn_issue
+
+    session = Session(id='old')
+    for code, prefix in [('HTTP_ERROR', '401: '), ('TRANSPORT', '')]:
+        session.append('turn/end', {'turn': 1, 'reason': 'error', 'code': code,
+                                    'message': prefix + 'Authorization: Bearer demo-key'})
+        issue = last_turn_issue(session)
+        assert issue['code'] == code and 'message' not in issue
+        assert issue.get('http_status') == (401 if prefix else None)
+
+
 def test_history_projects_reasoning_per_request(tmp_path):
     """issue #4：/history 把思维链（痕迹）投影到对应 assistant 消息上。
 
@@ -330,6 +373,40 @@ def test_web_session_title_endpoint(tmp_path):
     assert client.post(f"/sessions/{fresh['id']}/title", json={'title': '   '}).status_code == 400
 
 
+async def test_web_title_only_offloads_unopened_log(tmp_path, monkeypatch):
+    """冷重放不阻塞别的 SSE，常驻会话的事件订阅仍只在所属事件循环被调用。"""
+    import threading
+
+    from my_coder import web
+    from my_coder.web import sessions
+
+    directory = tmp_path / 'sess'
+    web.init_web(tmp_path, fake=True, sessions_dir=directory)
+    cold = Session(id='cold')
+    cold.bind_store(directory / 'cold.jsonl')
+    cold.append('session/workspace', {'workspace': str(tmp_path)})
+    main_thread = threading.get_ident()
+    listeners, workers = [], []
+    web.state.session.on_event(lambda event: listeners.append(threading.get_ident()))
+    original = Session.from_path
+
+    def replay(*args, **kwargs):
+        workers.append(threading.get_ident())
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(Session, 'from_path', staticmethod(replay))
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=web.app), base_url='http://test') as client:
+        assert (await client.post('/sessions/cold/title', json={'title': '冷会话'})).status_code == 200
+        assert (await client.post('/sessions/web/title', json={'title': '当前会话'})).status_code == 200
+        # 冷任务等待期间会话已打开时，只能回到主循环写，不能从工作线程唤醒监听器。
+        assert not await asyncio.to_thread(sessions.append_cold_title, 'web', '晚到的改名')
+        rows = (await client.get('/sessions')).json()
+    assert {item['id']: item['title'] for item in rows} == {'cold': '冷会话', 'web': '当前会话'}
+    assert listeners == [main_thread]
+    assert len(workers) == 1 and workers[0] != main_thread
+    assert list(web.state.seats) == ['web']
+
+
 def test_auto_title_trigger_conditions(tmp_path):
     """自动起名只在 真模型 + 无标题 + 首条消息 时触发（fake 一律跳过）。"""
     from my_coder import web
@@ -356,6 +433,12 @@ def test_auto_title_trigger_conditions(tmp_path):
     # 干净会话 + 真模型：触发
     s3 = Session(id='x')
     assert web.titles.should_auto_title(s3) is True
+    # 重放后的首条发言也走同一索引。直接读整份日志会在模型调用前增加一次线性复制。
+    s3.adopt(s2.events[0])
+    assert web.titles.first_user_message_just_landed(s3)
+    s3.append('user/message', create_user_message([TextBlock(text='第二句')]), surface_op='append')
+    assert not web.titles.first_user_message_just_landed(s3)
+    assert s3.count_events('user/message') == len(s3.events_of_type('user/message')) == 2
 
 
 def test_session_title_event_is_trace_not_surface(tmp_path):
@@ -538,10 +621,9 @@ def test_web_context_session_totals_accumulate(tmp_path):
     assert ctx2['session']['cache_hit_pct'] == 30      # 命中只统计报了拆分的：90/300
 
 
-def test_web_manual_compact_endpoint(tmp_path):
+def test_web_manual_compact_endpoint(tmp_path, monkeypatch):
     """手动压缩 POST /compact：fake 拒绝；真实模式压缩旧回合落 checkpoint。"""
-    import os
-    os.environ['DEEPSEEK_API_KEY'] = 'sk-placeholder'
+    monkeypatch.setenv('DEEPSEEK_API_KEY', 'sk-placeholder')
     from fastapi.testclient import TestClient
 
     from my_coder import web
@@ -1041,8 +1123,8 @@ async def test_web_sse_disconnect_cancels_agent(tmp_path):
     前端 busy 复位后新消息走 /chat 全堵在 next-turn 排队，新回合永远
     开不了。修复：断开时 agent.cancel() 直达 driver（记 turn/end aborted）。
 
-    可控挂起 LLM：流开着、agent 卡在等待 → 关流（asyncio 取消读取）→
-    等 agent 收敛 → 断言回合被 abort、agent 回 idle、inbox 被清。
+    让两个独立模型都进入等待后只断开第一条流。焦点在第二个会话上，
+    断开必须找到原席位，保留另一会话的流，且两份日志分别记中止与完成。
     """
 
     from my_coder import web
@@ -1056,7 +1138,7 @@ async def test_web_sse_disconnect_cancels_agent(tmp_path):
         async def stream(self, request, signal=None):
             self.started.set()
             await self.release.wait()          # 一直挂到测试放行/取消
-            yield StreamChunk(text='never', finish_reason='stop')
+            yield StreamChunk(text='继续运行的回复', finish_reason='stop')
 
     web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
     seat = web.state.seats['web']
@@ -1064,23 +1146,35 @@ async def test_web_sse_disconnect_cancels_agent(tmp_path):
 
     transport = httpx.ASGITransport(app=web.app)
     async with httpx.AsyncClient(transport=transport, base_url='http://test') as client:
-        async def read_sse() -> None:
-            async with client.stream('POST', '/chat',
-                                     json={'message': '首问', 'sid': 'web'}) as resp:
-                assert resp.status_code == 200
-                async for _ in resp.aiter_text():
-                    pass
-
-        reader = asyncio.create_task(read_sse())
-        await seat.agent.llm.started.wait()    # 回合确实挂起（agent running）
-        assert seat.agent.status == 'running'
-        reader.cancel()                        # 模拟客户端断开（点停止/关页）
+        other_id = (await client.post('/sessions/new')).json()['id']
+        other = web.state.seats[other_id]
+        other.agent.llm = HoldLlm()
+        reader = asyncio.create_task(client.post('/chat', json={'message': '要中止', 'sid': 'web'}))
+        survivor = asyncio.create_task(client.post('/chat', json={'message': '要保留', 'sid': other_id}))
         try:
-            await reader
-        except asyncio.CancelledError:
-            pass
-        # 断开后允许 run_agent 收尾（cancel 传播 + DONE 落队列）
-        await asyncio.sleep(0.3)
+            async with asyncio.timeout(10):
+                await asyncio.gather(seat.agent.llm.started.wait(), other.agent.llm.started.wait())
+                assert (await client.get('/sessions/activity')).json() == {'web': 'running', other_id: 'running'}
+                duplicate = await client.post('/chat', json={'message': '不能写入', 'sid': 'web'})
+                assert duplicate.status_code == 409
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+                await seat.agent.when_idle()
+                assert not survivor.done()
+                assert (await client.get('/sessions/activity')).json() == {other_id: 'running'}
+                other.agent.llm.release.set()
+                completed = await survivor
+                assert completed.status_code == 200
+                assert '继续运行的回复' in completed.text and '要中止' not in completed.text
+                assert (await client.get('/sessions/activity')).json() == {}
+        finally:
+            for task in (reader, survivor):
+                task.cancel()
+            await asyncio.gather(reader, survivor, return_exceptions=True)
+        for sid, expected, reason in (('web', '要中止', 'aborted'), (other_id, '要保留', 'completed')):
+            saved = Session.from_path(tmp_path / 'sess' / f'{sid}.jsonl', sid)
+            assert [m.content[0].text for m in saved.derive_messages() if m.role == 'user'] == [expected]
+            assert [e.data['reason'] for e in saved.events_of_type('turn/end')] == [reason]
         # agent 必须回 idle（driver 被 agent.cancel() 打断，不是被 shield 留着）
         assert seat.agent.status == 'idle', 'SSE 断开后 agent 必须被取消回 idle'
         # 回合记 aborted（不是 completed——被打断，不是自然结束）
@@ -1262,6 +1356,90 @@ def test_web_legacy_session_follows_host_default_without_rewriting_log(tmp_path)
     assert Path(switched['workspace']) == root_a.resolve()
     assert switched['history'][0]['text'] == '旧会话'
     assert [e.type for e in load_events(sessions_dir / 'legacy.jsonl')] == ['user/message']
+
+
+def test_web_workspace_preview_is_read_only_and_revalidates_on_create(tmp_path):
+    """确认目录只做预检，输入错误或确认后目录移走都不能留下空白会话。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    client = TestClient(web.app)
+    workspace = tmp_path / '代码 目录'
+    workspace.mkdir()
+    before = client.get('/sessions').json()
+    for value in (None, 123, str(tmp_path / 'missing'), str(tmp_path / 'sess' / 'web.jsonl')):
+        assert client.post('/workspaces/resolve', json={'workspace': value}).status_code == 400
+    assert client.post('/workspaces/resolve', json={'workspace': ' '}).json() == {
+        'workspace': str(tmp_path.resolve()),
+    }
+    path = client.post('/workspaces/resolve', json={'workspace': f' {workspace} '}).json()
+    assert path == {'workspace': str(workspace.resolve())}
+    workspace.rename(tmp_path / 'moved')
+    assert client.post('/sessions/new', json=path).status_code == 400
+    assert client.get('/sessions').json() == before
+    assert list(web.state.seats) == ['web']
+    assert web.state.current_sid == 'web'
+
+
+def test_web_list_survives_partial_log_and_rechecks_it(tmp_path, monkeypatch):
+    """同目录的一个写入者只写了半行时，其他会话仍要能进入，补齐后再列出来。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+    from my_coder.web import sessions
+
+    directory = tmp_path / 'sess'
+    web.init_web(tmp_path, fake=True, sessions_dir=directory)
+    client = TestClient(web.app)
+    sid = client.post('/sessions/new').json()['id']
+    partial = directory / 'busy.jsonl'
+    line = json.dumps({'type': 'session/title', 'data': {'$dict': {'title': '测试'}}},
+                      ensure_ascii=False).encode()
+    original = sessions.normalize_recorded_workspace
+    lookups = []
+
+    def track(workspace):
+        lookups.append(workspace)
+        return original(workspace)
+
+    monkeypatch.setattr(sessions, 'normalize_recorded_workspace', track)
+    for cut in (len(line) - 1, line.index('测'.encode()) + 1):
+        partial.write_bytes(line[:cut])
+        lookups.clear()
+        assert {item['id'] for item in client.get('/sessions').json()} == {'web', sid}
+        assert lookups == [str(tmp_path.resolve())]
+        assert partial.read_bytes() == line[:cut]
+    partial.write_bytes(line + b'\n')
+    listing = {item['id']: item for item in client.get('/sessions').json()}
+    assert listing['busy']['title'] == '测试'
+
+
+def test_web_list_only_scans_requested_session_files(tmp_path, monkeypatch):
+    """跨页更新只读变更的摘要，不能用查询参数拼出工作区外的路径。"""
+    from fastapi.testclient import TestClient
+
+    from my_coder import web
+    from my_coder.web import sessions
+
+    web.init_web(tmp_path, fake=True, sessions_dir=tmp_path / 'sess')
+    client = TestClient(web.app)
+    sid = client.post('/sessions/new').json()['id']
+    client.post('/sessions/new')
+    original = sessions.scan_log
+    scanned = []
+
+    def track(path, **kwargs):
+        scanned.append(path.stem)
+        return original(path, **kwargs)
+
+    monkeypatch.setattr(sessions, 'scan_log', track)
+    result = client.get('/sessions', params={'sid': ['../outside', sid, 'web', sid]})
+    assert {item['id'] for item in result.json()} == {'web', sid}
+    assert sorted(scanned) == sorted(['web', sid])
+    assert client.get('/sessions', params={'sid': 'missing'}).json() == []
+    assert len(scanned) == 2
 
 
 def test_web_workspace_validation_and_immutability(tmp_path):
@@ -1467,10 +1645,16 @@ def test_web_sessions_report_whether_the_workspace_still_exists(tmp_path):
     root_b.rename(tmp_path / 'b-moved')          # 目录没了（删/改名/换成文件都算）
     listing = {item['id']: item for item in client.get('/sessions').json()}
     assert listing[sid]['workspace_ok'] is False
-    # 列表照实显示"记着的那个路径"，但**重新打开**这个会话会被 409 拒（两处不矛盾：
-    # 一个说记着什么，一个说能不能用）。注意 seat 已经开着时不会重新校验目录——
-    # 运行中的对话不因为它的目录被删就被打断（工具调用自己会报 file not found）
+    # 重新切换或发送前，即使命中空闲席位也要检查目录。原来的历史和焦点都保留。
     assert listing[sid]['workspace'] != ''
+    assert client.post('/sessions/web/switch').status_code == 200
+    assert client.post(f'/sessions/{sid}/switch').status_code == 409
+    assert client.post('/chat', json={'sid': sid, 'message': '请检查目录'}).status_code == 409
+    assert web.state.current_sid == 'web'
+    assert web.state.seats[sid].session.derive_messages() == []
+    (tmp_path / 'b-moved').rename(root_b)
+    assert client.post(f'/sessions/{sid}/switch').status_code == 200
+    root_b.rename(tmp_path / 'b-moved')
     web.init_web(host, fake=True, sessions_dir=tmp_path / 'sess')   # 换宿主 = 丢掉内存里的 seat
     assert client.post(f'/sessions/{sid}/switch').status_code == 409
 

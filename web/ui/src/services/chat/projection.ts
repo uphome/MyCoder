@@ -1,4 +1,5 @@
-import type { ChatSummary, HostedSession, Snapshot } from '../api/mycoder.js'
+import type { TranslationKey } from '../../i18n/index.js'
+import type { ChatSummary, HostedSession, Snapshot, TurnOutcome } from '../api/mycoder.js'
 import type { Frame } from '../api/ours.js'
 import type { AgentTool, AssistantMessage, Message, ReplyBlock, UserMessage } from './types.js'
 
@@ -8,6 +9,33 @@ const assistant = (id: string, createdAt: number): AssistantMessage => ({
 
 export const userMessage = (id: string, content: string, createdAt: number): UserMessage =>
   ({ id, createdAt, role: 'user', content, files: [] })
+
+const streamErrors = new Map<string, TranslationKey>([
+  ['INCOMPLETE_STREAM', 'agentStreamInterrupted'],
+  ['INVALID_STREAM', 'agentInvalidStream'],
+  ['EMPTY_RESPONSE', 'agentEmptyResponse'],
+  ['TRANSPORT', 'agentProviderNetwork'],
+  ['CONTENT_FILTER', 'agentContentFiltered'],
+  ['INSUFFICIENT_SYSTEM_RESOURCE', 'completionServerBusyToast'],
+])
+
+/** 失败与截断提示只供界面展示。实时帧、跨标签页刷新和重开历史走同一份解释。 */
+export const turnNotice = (id: string, outcome: TurnOutcome, now: number): AssistantMessage => {
+  const reply = assistant(id, now)
+  if (outcome.reason === 'max-tokens') {
+    return { ...reply, stopReason: 'max_tokens' }
+  }
+  const key = streamErrors.get(outcome.code ?? '') ?? (outcome.message ? undefined : 'agentFailed')
+  return {
+    ...reply, status: 'error',
+    error: {
+      kind: outcome.http_status ? 'http' : 'stream',
+      status: outcome.http_status,
+      message: outcome.message ?? '',
+      localMessage: key ? { key } : undefined,
+    },
+  }
+}
 
 /** 逐行恢复日志顺序。工具结果就地挂回发起调用的那次请求，避免画出空用户气泡。 */
 export const projectHistory = (snapshot: Snapshot, summary: ChatSummary): HostedSession => {
@@ -46,6 +74,9 @@ export const projectHistory = (snapshot: Snapshot, summary: ChatSummary): Hosted
       messages.push(reply)
     }
   })
+  if (snapshot.last_issue) {
+    messages.push(turnNotice(id + ':issue', snapshot.last_issue, summary.updatedAt))
+  }
   return { ...summary, id, workspace, queue, todos, context, messages, approvals: [] }
 }
 
@@ -160,6 +191,9 @@ export const projectFrames = (
         break
       case 'turn_end':
         finish(frame.reason === 'aborted' ? 'stopped' : 'done')
+        if (frame.reason === 'max-tokens') {
+          messages.push(turnNotice(requestId + ':limit:' + messages.length, frame, now))
+        }
         next.context = frame.context
         next.approvals = []
         break

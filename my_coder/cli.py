@@ -15,7 +15,7 @@ import logging
 from pathlib import Path
 
 from .app.constants import READONLY_CLOSE_AT, READONLY_NUDGE_AT
-from .app.factory import build_agent, load_env
+from .app.factory import build_agent, load_env, require_api_key
 from .app.ui import render_event
 from .state.recovery import repair_dangling_tool_calls
 from .state.session import Session
@@ -24,6 +24,8 @@ from .values.persistence import load_events
 
 async def _prepare(args) -> tuple[Session, dict]:
     """加载/重放会话并返回 session 与渲染状态（单次任务与 REPL 共用）。"""
+    if not args.fake:
+        require_api_key()
     session_path = Path(args.sessions) / f'{args.session}.jsonl'
     if session_path.exists() and not args.resume:
         raise SystemExit(

@@ -66,11 +66,7 @@ def should_auto_title(session: Session) -> bool:
     args = state.args
     if args is None or args.fake:
         return False
-    if any(e.type == 'session/title' for e in session.events):
-        return False
-    if any(e.type == 'user/message' for e in session.events):
-        return False
-    return True
+    return not session.count_events('session/title') and not session.count_events('user/message')
 
 
 def first_user_message_just_landed(session: Session) -> bool:
@@ -83,10 +79,8 @@ def first_user_message_just_landed(session: Session) -> bool:
     args = state.args
     if args is None or args.fake:
         return False
-    if any(e.type == 'session/title' for e in session.events):
-        return False
-    user_messages = [e for e in session.events if e.type == 'user/message']
-    return len(user_messages) == 1
+    # 回调在用户消息落盘后、模型请求前同步执行。这里读全量 events 会每轮重建整份元组。
+    return not session.count_events('session/title') and session.count_events('user/message') == 1
 
 
 async def auto_title(seat: Seat, first_text: str) -> None:

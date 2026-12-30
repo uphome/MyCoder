@@ -67,14 +67,30 @@ def load_env(path: Path) -> None:
     """把 .env 里的 KEY=VALUE 注入进程环境；已存在的环境变量优先（不覆盖）。"""
     if not path.exists():
         return
-    for line in path.read_text(encoding='utf-8').splitlines():
+    # Windows 编辑器常给 UTF-8 文件带 BOM，不能让它变成第一个变量名的一部分。
+    for line in path.read_text(encoding='utf-8-sig').splitlines():
         line = line.strip()
         if not line or line.startswith('#') or '=' not in line:
             continue
         key, _, value = line.partition('=')
         key = key.strip()
         if key and key not in os.environ:
-            os.environ[key] = value.strip()
+            value = value.strip()
+            if len(value) >= 2 and value[0] in ('"', "'") and value[-1] == value[0]:
+                value = value[1:-1]
+            os.environ[key] = value
+
+
+def require_api_key() -> str:
+    """两个入口都先检查配置，让启动失败发生在读写会话之前。"""
+    key = os.environ.get('DEEPSEEK_API_KEY', '').strip()
+    if not key:
+        path = Path(__file__).resolve().parents[2] / '.env'
+        raise SystemExit(
+            f'未设置 DEEPSEEK_API_KEY。请设置环境变量，或在 {path} 中写入 '
+            'DEEPSEEK_API_KEY=你的密钥 后重新启动。离线演示可加 --fake。'
+        )
+    return key
 
 
 def _progress_policy(args) -> ProgressPolicy:
@@ -242,12 +258,9 @@ def build_agent(session: Session, args, ui_state: dict | None, hooks=None,
         llm = demo
         options = {'provider': 'fake', 'model': 'fake-model'}
     else:
-        api_key = os.environ.get('DEEPSEEK_API_KEY')
-        if not api_key:
-            raise SystemExit('missing DEEPSEEK_API_KEY (set it in the environment or run with --fake)')
         llm = OpenAiCompatibleLlm(
             base_url=os.environ.get('DEEPSEEK_BASE_URL', 'https://api.deepseek.com'),
-            api_key=api_key,
+            api_key=require_api_key(),
             model=args.model,
             provider='deepseek',
         )

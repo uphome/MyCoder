@@ -121,6 +121,35 @@ def _checkpoint_payload(event: SessionEvent) -> dict:
     return {'seq': event.seq, 'hidden': event.shadowed, 'text': first_text_of(event.data)}
 
 
+def _turn_outcome(data: dict) -> dict:
+    """实时和重开对话共用错误信息，只透传已记录的必要字段。"""
+    outcome = {'reason': data['reason']}
+    if data['reason'] == 'error':
+        for key in ('code', 'message', 'http_status'):
+            if key in data:
+                outcome[key] = data[key]
+        # 早期日志可能把鉴权头或服务端的完整响应记进了 message。重放只取状态码，
+        # 不把旧版原文重新发给浏览器。新客户端的 HTTP 错误另有结构化状态码。
+        if data.get('code') == 'TRANSPORT':
+            outcome.pop('message', None)
+        elif data.get('code') == 'HTTP_ERROR' and 'http_status' not in data:
+            prefix, sep, _ = str(outcome.pop('message', '')).partition(':')
+            if sep and len(prefix) == 3 and prefix.isdecimal() and 400 <= int(prefix) < 600:
+                outcome['http_status'] = int(prefix)
+    return outcome
+
+
+def last_turn_issue(session: Session) -> dict | None:
+    """失败的请求没有 assistant 消息。重开时解释末条输入为何没回复，不把提示写入模型记忆。"""
+    for event in reversed(session.events):
+        if event.type == 'turn/end':
+            data = cast(dict, event.data)
+            return _turn_outcome(data) if data['reason'] in ('error', 'blocked', 'max-tokens') else None
+        if event.type in ('turn/start', 'user/message'):
+            break
+    return None
+
+
 def history_payloads(session) -> list[dict]:
     """会话历史消息载荷（页面加载/刷新用），user 消息附带其回合归属。
 
@@ -313,15 +342,11 @@ def event_to_payload(event, session: Session | None = None, agent=None) -> dict 
     if event.type == 'turn/end':
         # 回合结束附带上下文占用（圆环数据）：真实 usage 估算 / 1M 窗口。
         # 用事件所属会话的占用（并发隔离：不要读全局焦点会话的）
-        payload = {
+        return {
             'type': 'turn_end',
-            'reason': event.data['reason'],
+            **_turn_outcome(cast(dict, event.data)),
             'context': context_payload(session),
         }
-        # 模型请求失败时，透传本轮已经记录的错误，避免界面把断流当作空回复。
-        if event.data['reason'] == 'error' and event.data.get('message'):
-            payload['message'] = event.data['message']
-        return payload
     return None
 
 

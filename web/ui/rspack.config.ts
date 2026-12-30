@@ -95,7 +95,7 @@ const target = process.env.MYCODER_API_ORIGIN ?? 'http://127.0.0.1:8000'
 export default defineConfig(createConfig({
   devServer: {
     proxy: [{
-      context: ['/sessions', '/history', '/meta', '/chat', '/approval', '/queue', '/steer', '/compact', '/legacy', '/vendor', '/models'],
+      context: ['/sessions', '/workspaces', '/history', '/meta', '/chat', '/approval', '/queue', '/steer', '/compact', '/legacy', '/vendor', '/models'],
       target,
     }],
   },

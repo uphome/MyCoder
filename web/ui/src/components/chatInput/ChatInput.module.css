@@ -300,6 +300,49 @@
   background: var(--dsw-alias-interactive-bg-hover);
 }
 
+.picker {
+  width: 480px;
+  max-height: calc(var(--app-viewport-height, 100dvh) - 32px);
+  overflow-y: auto;
+}
+
+.error {
+  margin-top: 8px;
+  color: var(--dsw-alias-state-error-primary);
+  font-size: 13px;
+}
+
+.recent {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--dsw-alias-border-l1);
+  font-size: 13px;
+
+  button {
+    padding: 8px;
+    border: none;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--dsw-alias-label-primary);
+    font: inherit;
+    text-align: left;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+  }
+
+  button:hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  button[aria-pressed='true'] {
+    background: var(--dsw-specific-sidebar-nav-item-active-accent);
+    color: var(--dsw-alias-brand-text);
+  }
+}
+
 .pathInput {
   box-sizing: border-box;
   height: 42px;
@@ -314,6 +357,11 @@
 
 .pathInput:focus {
   outline: 1px solid var(--dsw-alias-brand-primary);
+}
+
+.pathInput[aria-invalid='true'] {
+  border-color: var(--dsw-alias-state-error-primary);
+  outline-color: var(--dsw-alias-state-error-primary);
 }
 
 .hint {

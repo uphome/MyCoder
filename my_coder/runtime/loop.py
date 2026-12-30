@@ -75,6 +75,10 @@ class _BlockAssembler:
         blocks: list = []
         if self._text:
             blocks.append(TextBlock(text=''.join(self._text)))
+        # 长度上限可能恰好落在工具名、参数或一批调用中间。保留可供续写的正文，
+        # 不把本轮不会执行、也没有 tool/result 的调用写进下一次请求的历史。
+        if self.finish_reason == 'length':
+            return blocks
         for index in sorted(self._tool_calls):
             call = self._tool_calls[index]
             blocks.append(ToolCallBlock(id=call['id'], name=call['name'], arguments=''.join(call['arguments'])))
@@ -188,6 +192,7 @@ async def run_turn(agent) -> bool:
         session.append('turn/end', {
             'turn': turn, 'reason': 'error',
             'code': failure.code, 'message': failure.message,
+            **({'http_status': failure.http_status} if failure.http_status is not None else {}),
         })
         raise
     session.append('turn/end', {'turn': turn, 'reason': end_reason})
@@ -251,13 +256,12 @@ async def _run_step(agent, turn: int, step: int, assembly: dict, prepare_started
         # 纯函数）；无内容时贡献者返回 None，循环一行都不多叠。
         # 它不是事件，但 request/header.runtime_status 会把 {名字: 原文} 记下来供审计。
         statuses = agent.runtime_status.collect(session)
-        messages = session.derive_messages()
-        for _, text in statuses:
-            messages.append(create_user_message([TextBlock(text=text)]))
+        extra = [create_user_message([TextBlock(text=text)]) for _, text in statuses]
         if closing and agent.progress.closing_text:
             # 收尾指令与运行时状态同一通道（合成 user 消息、不进日志、可审计）：
             # 它是"这一步为什么没有工具面"的原因说明——原因必须和事实一起给模型
-            messages.append(create_user_message([TextBlock(text=agent.progress.closing_text)]))
+            extra.append(create_user_message([TextBlock(text=agent.progress.closing_text)]))
+        messages = session.request_messages(extra)
         request = LlmRequest(
             provider=provider,
             model=model,
@@ -265,7 +269,7 @@ async def _run_step(agent, turn: int, step: int, assembly: dict, prepare_started
             # 它只在工作区指令文件真的变了的时候才变字节，所以前缀缓存照样命中；
             # 运行时状态在 messages 末尾（每步都变的东西不该进稳定前缀）。
             system=agent.prompt.render(assembly, ctx={'agent': agent}),
-            messages=tuple(messages),
+            messages=messages,
             # 收尾步（只读预算用尽）：这一次请求**不带工具面**，模型只能出文字。
             tools=() if closing else tuple(agent.tools.schemas()),
             max_tokens=config.get('max_tokens') or agent.options.get('max_tokens'),

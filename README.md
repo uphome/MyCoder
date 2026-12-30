@@ -8,7 +8,7 @@
 
 `日志是唯一事实源` · `模型可见 ⟺ 可重建` · `被动状态机 + Inbox` · `决策走钩子`
 
-![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)
 ![license](https://img.shields.io/badge/license-MIT-4d6bfe)
 ![web](https://img.shields.io/badge/Web%20UI-DeepSeek%20chat--demo%20fork-39c5cf)
 
@@ -18,14 +18,13 @@
 
 ## 这是什么
 
-**它不是又一个 agent 应用**，而是**把 agent 框架本身讲清楚**：分层与不变式都由测试守着，
-每个机制都写下了它的取舍理由（完整清单见 [docs/architecture.md](docs/architecture.md)）。
-前端复用了 DeepSeek 开源的 `chat-demo` 视觉层，源码在 `web/ui/`，构建产物随仓库提交，
-运行时由 FastAPI 直接托管，不需要 Node。原来的单文件页面保留在 `/legacy`，方便对照。
-早期保存在浏览器里的聊天记录可从新版设置页导出。
+MyCoder 用一个能运行的编码助手展示模型、工具、会话与并发调度如何协作。
+你可以在终端或浏览器里让它读文件、搜代码、改代码和跑测试。不同对话能同时执行，
+写文件和运行命令前需要你批准。使用前请阅读[工作区和命令的安全边界](#安全警告)。
 
-它不是玩具：模型真能在这个仓库里读文件、搜代码、改代码、跑 `pytest`、联网查资料，
-并且**每次对话只被允许读写你指定的那个目录**。
+Web 端复用 DeepSeek 开源的 [chat-demo](https://github.com/deepseek-ai/chat-demo) 视觉层。
+[前端源码](web/ui/) 和构建产物随仓库提交，由 FastAPI 托管，启动时无需安装 Node。
+技术细节见[架构说明](docs/architecture.md)和[性能评测](docs/performance.md)。
 
 ```console
 $ my-coder --fake --workspace . "read README.md and summarize"
@@ -75,23 +74,27 @@ conda run --no-capture-output -n agent-demo python -m my_coder.web \
   --workspace . --fake
 ```
 
-真实模型使用 DeepSeek 官方 API。先在 PowerShell 设置密钥，再去掉 `--fake`：
+### 使用真实 DeepSeek API
+
+在仓库根目录的本地 `.env` 写入 `DEEPSEEK_API_KEY=你的密钥`，或在启动服务的终端设置同名环境变量。
+已有环境变量优先，配置变更后需要重启。不要提交密钥。缺少密钥时，真实模式会在创建会话前退出并提示配置位置。
+
+在仓库根目录用 PowerShell 运行下面的命令，然后打开 [MyCoder](http://127.0.0.1:8000/ui/)。
+如果离线服务占用了同一端口，请先停止它。
 
 ```powershell
-$env:DEEPSEEK_API_KEY = "sk-..."
-conda run --no-capture-output -n agent-demo python -m my_coder.cli `
-  --workspace . "给这个仓库补一个测试并跑通"
+conda run --no-capture-output -n agent-demo python -m my_coder.web --workspace .
 ```
 
-`--workspace` 是工具唯一的读写边界，由你显式声明。CLI 不带任务参数时会进入 REPL，
-支持多轮对话、`/compact` 和 `/exit`；恢复已有日志使用启动参数 `--resume`。Windows 控制台是 GBK，使用 `--no-capture-output`
-可以避免 conda 转发输出时的中文乱码。仓库的完整命令约定见 `AGENTS.md`。
+输入框旁的“离线演示”表示正在使用脚本模型，真实模式在这里显示模型名。只有发起真实请求才能验证密钥和额度。
+终端启动方式为 `conda run --no-capture-output -n agent-demo python -m my_coder.cli --workspace .`。
+不带任务参数会进入交互模式，支持多轮对话、`/compact` 和 `/exit`，恢复会话用 `--resume`。
 
 ---
 
 ## 能做什么
 
-### 十二个工具
+### 十五个工具
 
 | 工具 | 说明 |
 |---|---|
@@ -103,31 +106,27 @@ conda run --no-capture-output -n agent-demo python -m my_coder.cli `
 | `web_search` | 联网搜索：走 **DeepSeek 官方原生搜索**（服务端工具），不自己抓网页 |
 | `skill` | 按名字取技能正文（包内 `bundled_skills/` + 工作区 `skills/`），技能是"指令文件"不是新能力 |
 | `session_manifest` / `read_turn` | **上下文召回**（见下）：列某个会话的用户话清单 / 按回合号读回原文 |
+| `job_list` / `job_output` / `job_kill` | 查看后台任务、读取结果、终止任务 |
 
 `edit` / `write_file` / `bash` 执行前会**停下来等你批准**（CLI 输 `y`，Web 点按钮）；
 拒绝不是失败：模型会收到一条"没执行"的结果，自己换方案。工具失败（坏参数、异常、超时）
 一律降级成一条 `is_error` 结果，**不会炸掉对话**。
 
-### 两个入口，同一份日志
+### 在 Web 里工作
 
-**CLI** 渲染成终端，**Web** 渲染成 DOM——UI 只是日志的投影，框架代码一行不改。
-
-Web 默认入口是 `/ui/`。它复用了 `deepseek-ai/chat-demo` 的组件、主题、Markdown 和多语言能力，
-再接入 MyCoder 自己的会话、SSE、审批、队列、todo 和压缩接口。浏览器端不保存第二份会话事实，
-刷新或切换会话都从后端日志投影恢复。
-
-Web 端：流式输出 + 可折叠思维链 + 工具卡片 · 多会话管理（新建/切换/删除/双击改名，
-首条消息后自动起名）· 批准按钮 · **每对话一个工作区**（创建时定下、写进日志、不可变）·
-常驻 todo dock · **运行中插队**（`steer`）· 待处理消息分区（排队进队列区，插队画在消息流尾部）·
-输入框旁的**上下文占用圆环**（占用 %、全会话 token、缓存命中率、手动压缩按钮）·
-两会话并行互不干扰（按 seat 隔离）。常驻会话上限 3（`--max-open-seats` 可调）：超限时按 LRU 释放**空闲**会话，正在跑的不释放；被释放的会话会提示"已释放、点开重开"。
-新版 `/ui/` 还会在侧栏显示其他标签页的运行、审批和压缩状态；同一会话仍只允许一条活动流，运行中输入会进入该会话的插队队列。旧 `/legacy` 页面保留原来的单流体验。
+| 想做什么 | 操作 |
+|---|---|
+| 找回对话 | 按 `Ctrl+K` 或 `⌘K`，输入标题、工作区路径或会话 ID。可用空格组合条件，Enter 打开首项，Esc 清空搜索 |
+| 切换项目 | 新对话中点文件夹，选择最近目录或输入路径。确认时先校验目录，首次发送时再创建会话。已有对话的工作区固定 |
+| 暂时切走 | 未发内容在本标签页按会话保留，侧栏标记“草稿”。刷新或关页会丢失未提交的草稿 |
+| 阅读长回复 | 上翻时暂停自动跟随，点输入框上方的向下箭头返回最新消息。点上下文圆环查看 token、缓存命中率或手动压缩 |
+| 处理失败 | 连接中断、鉴权失败、余额不足、限流和输出截断会显示不同提示。重开对话仍可看到上一轮的失败原因 |
 
 ### 同时运行多个会话
 
-新版 `/ui/` 允许多个不同会话同时执行。每个会话都有独立的 Seat、Agent、Inbox、审批状态、
-SSE 流和工作区日志。打开两个标签页后分别创建会话并发送任务即可并行运行，停止其中一个会话
-不会取消另一个会话。侧栏会显示其他标签页的运行、审批和压缩状态，后台完成或失败也会留下未读提示。
+在 `/ui/` 给会话 A 发任务，运行中点“开启新对话”再给 B 发任务。两条流可以在同一页面并行，
+停止其中一条不会取消另一条。也可以在不同标签页分别发起任务，侧栏会同步运行、审批、压缩和改名状态。
+审批和停止操作留在发起任务的页面。两个会话若选择了同一个目录，仍会读写同一批文件。
 
 同一个会话只允许一条活动流。运行中再次输入会进入该会话的 `steer` 队列，重复打开同一会话的
 并发请求会收到 409，避免两条模型流同时写入同一份日志。`--max-open-seats` 默认是 3，
@@ -144,7 +143,7 @@ SSE 流和工作区日志。打开两个标签页后分别创建会话并发送�
 消息投影和 token 账，避免长会话在每次请求前重复折叠整份日志。新版前端还会合并同一会话的
 重复历史重放请求，快速切换或重复点击不会把相同 JSONL 并行读取多次。
 
-性能指标和复现命令见 [docs/performance.md](docs/performance.md)。
+见[性能指标和对比命令](docs/performance.md)，以及[会话体验优化记录和实测数据](docs/notes/implemented/testing/2026-12-30-web-performance.md)。
 
 ### 长会话不会撑爆
 
@@ -188,7 +187,7 @@ SSE 流和工作区日志。打开两个标签页后分别创建会话并发送�
 能力   my_coder/capability/{llm,hooks}.py
 值     my_coder/values/{messages,persistence,limits}.py
 应用   my_coder/app/{factory,constants,sandbox,workspace,ui,skills,instructions,compaction,recall}.py
-       my_coder/tools/（十二个工具）· my_coder/bundled_skills/（随包发布的技能）
+       my_coder/tools/（十五个工具）· my_coder/bundled_skills/（随包发布的技能）
 ```
 
 ## 五条不变式
@@ -217,7 +216,7 @@ Web 端默认只绑 `127.0.0.1` 且不校验来源——**不要**把它暴露�
 ```sh
 conda run -n agent-demo python -m ruff check my_coder tests eval
 conda run -n agent-demo python -m mypy my_coder
-conda run -n agent-demo python -m pytest  # 330 个测试（4 条平台相关会 skip）
+conda run -n agent-demo python -m pytest  # 373 个测试（跳过数量取决于平台）
 ```
 
 前端改动还要在 `web/ui/` 运行 `pnpm test && pnpm type && pnpm lint && pnpm build`。

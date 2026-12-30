@@ -19,11 +19,13 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncIterable, Callable
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
@@ -31,15 +33,17 @@ from starlette.types import Receive, Scope, Send
 
 from ..app.compaction import run_compaction, select_compact_range
 from ..app.constants import READONLY_CLOSE_AT, READONLY_NUDGE_AT
-from ..app.factory import load_env
+from ..app.factory import load_env, require_api_key
 from .payload import event_to_payload, first_text_of, queue_rows
 from .sessions import (
     SessionIdInUse,
-    append_title,
+    append_cold_title,
+    append_open_title,
     claim_stream,
     delete_session_file,
     open_session,
     open_session_seat,
+    resolve_new_workspace,
     scan_sessions,
     session_activity,
     session_snapshot,
@@ -55,6 +59,19 @@ from .titles import auto_title, clean_title, first_user_message_just_landed
 # 静态资源（web/）与 .env 都在仓库根。**拆包时这里最容易算错**，手测清单第一条就是它。
 _ROOT = Path(__file__).resolve().parents[2]
 
+
+class _UIFiles(StaticFiles):
+    """更新后先核对入口，内容带哈希的资源允许直接复用。"""
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304):
+            # HTML 引用的一组文件名随构建改变。若浏览器猜测它仍新鲜，就会请求已经移除的包。
+            hashed = re.search(r'\.[a-f0-9]{8}\.[^.]+$', Path(path).name)
+            response.headers['Cache-Control'] = 'public, max-age=31536000, immutable' if hashed else 'no-cache'
+        return response
+
+
 app = FastAPI(title='MyCoder web')
 # 保留早期演示客户端使用的模拟接口。当前前端直接消费 /chat 的事件流。
 from .anthropic import router as _anthropic_router  # noqa: E402 - 循环导入约束下放在 app 之后
@@ -68,7 +85,7 @@ app.mount('/vendor', StaticFiles(directory=_ROOT / 'web' / 'vendor'), name='vend
 # 给一条明确指引，而不是 404 到别的东西上。
 _UI_DIST = _ROOT / 'web' / 'ui' / 'dist'
 if (_UI_DIST / 'index.html').is_file():
-    app.mount('/ui', StaticFiles(directory=_UI_DIST, html=True), name='ui')
+    app.mount('/ui', _UIFiles(directory=_UI_DIST, html=True), name='ui')
 else:
     @app.get('/ui')
     @app.get('/ui/{rest:path}')
@@ -138,6 +155,9 @@ def init_web(workspace: Path, fake: bool = False, model: str = 'deepseek-v4-flas
     用独立 sessions_dir，若不清空，旧目录的 seat（同 sid，如 'web'）会被复用，把上个
     会话的内存日志带进新初始化。
     """
+    # 缺少密钥时不要创建空日志，更不能为了诊断配置先改写历史会话。
+    if not fake:
+        require_api_key()
     sessions_dir = Path(sessions_dir or '.sessions')
     state.reset(sessions_dir, argparse.Namespace(
         fake=fake, model=model, workspace=workspace, hide_reasoning=False,
@@ -190,9 +210,10 @@ def meta() -> dict:
 
 
 @app.get('/sessions')
-def sessions() -> list[dict]:
+def sessions(sid: Annotated[list[str] | None, Query()] = None) -> list[dict]:
+    """首屏列出全部会话。收到跨页变更时只需读取涉及的几份摘要。"""
     _check_init()
-    return scan_sessions()
+    return scan_sessions(only=set(sid) if sid is not None else None)
 
 
 @app.get('/sessions/activity')
@@ -200,6 +221,17 @@ async def active_sessions() -> dict[str, str]:
     """跨页面观察正在运行的会话。只读常驻席位，不重扫历史，也不切换焦点。"""
     _check_init()
     return session_activity()
+
+
+@app.post('/workspaces/resolve')
+async def check_workspace(request: Request) -> dict:
+    """只在用户确认路径时解析，不创建目录、日志或席位，也不切换全局焦点。"""
+    _check_init()
+    workspace = (await _json_object(request)).get('workspace')
+    if not isinstance(workspace, str):
+        raise HTTPException(400, 'workspace must be a string')
+    path = await _offload(resolve_new_workspace, workspace)
+    return {'workspace': str(path)}
 
 
 @app.post('/sessions/new')
@@ -290,7 +322,10 @@ async def session_title(sid: str, request: Request) -> dict:
     title = clean_title(body['title'])
     if not title:
         raise HTTPException(400, 'title must not be empty')
-    append_title(sid, title, source='user')
+    # 列表里的任意会话都能改名。冷日志的重放不应挡住其他对话的流式输出。
+    while not append_open_title(sid, title):
+        if await _offload(append_cold_title, sid, title):
+            break
     return {'id': sid, 'title': title, 'source': 'user'}
 
 

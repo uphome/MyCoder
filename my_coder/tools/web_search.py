@@ -30,7 +30,6 @@
 """
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
@@ -305,20 +304,21 @@ async def deepseek_search_backend(
                 },
                 json=body,
             )
-    except httpx.HTTPError as error:
-        # 网络/超时都是"结果"不是崩溃：模型看到原因后可换关键词或改走 bash
-        raise WebSearchError('WEB_PROVIDER_ERROR', f'DeepSeek search request failed: {error}') from error
+    except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as error:
+        # 错误文本可能含 x-api-key 请求头。只保留类型，异常链也不能带回原文。
+        raise WebSearchError(
+            'WEB_PROVIDER_ERROR', f'DeepSeek search request failed: {type(error).__name__}') from None
     if response.status_code != 200:
+        # 工具结果会进入模型记忆。截断前先做脱敏，避免边界切在回显的密钥中间。
+        detail = _error_detail(response).replace(key, '***')[:200]
         raise WebSearchError(
             'WEB_PROVIDER_HTTP_ERROR',
-            f'DeepSeek search endpoint {endpoint} returned HTTP {response.status_code}: '
-            f'{_error_detail(response)}',
+            f'DeepSeek search returned HTTP {response.status_code}: {detail}',
         )
     try:
         payload = response.json()
-    except json.JSONDecodeError as error:
-        raise WebSearchError(
-            'WEB_PROVIDER_ERROR', f'DeepSeek returned an unprocessable response body: {error}') from error
+    except ValueError:
+        raise WebSearchError('WEB_PROVIDER_ERROR', 'DeepSeek returned an unprocessable response body') from None
     outcome = parse_search_response(payload)
     return SearchOutcome(summary=outcome.summary, results=outcome.results[:max_results])
 
@@ -327,8 +327,8 @@ def _error_detail(response: httpx.Response) -> str:
     """从错误响应里抠一句可读的 detail（拿不到就返回状态行，绝不因此再抛）。"""
     try:
         payload = response.json()
-    except (json.JSONDecodeError, ValueError):
-        return response.text[:200] or '(no body)'
+    except ValueError:
+        return response.text or '(no body)'
     if isinstance(payload, dict):
         error = payload.get('error')
         if isinstance(error, str) and error:
@@ -337,7 +337,7 @@ def _error_detail(response: httpx.Response) -> str:
             return str(error['message'])
         if payload.get('message'):
             return str(payload['message'])
-    return str(payload)[:200]
+    return str(payload)
 
 
 def merge_outcomes(
@@ -487,8 +487,8 @@ def register(
                 # 结构化失败 → 显式 is_error：缺 key / HTTP 错误 / 没触发原生搜索
                 return ToolOutcome(
                     content=f'web_search failed [{error.code}]: {error.message}', is_error=True)
-            except httpx.HTTPError as error:
-                return ToolOutcome(content=f'web_search failed: {error}', is_error=True)
+            except (httpx.HTTPError, httpx.InvalidURL, UnicodeEncodeError) as error:
+                return ToolOutcome(content=f'web_search failed: {type(error).__name__}', is_error=True)
             except Exception as error:  # noqa: BLE001 - 工具包装层绝不抛异常，一律降级为结果
                 return ToolOutcome(
                     content=f'web_search failed: {type(error).__name__}: {error}', is_error=True)
